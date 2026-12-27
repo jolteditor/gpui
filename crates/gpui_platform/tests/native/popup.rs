@@ -16,6 +16,8 @@ use gpui::{
     px, size,
 };
 use libtest_mimic::Completion;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use std::{cell::RefCell, rc::Rc};
 
 const ANCHOR_RECT: Bounds<Pixels> = Bounds {
     origin: point(px(120.), px(100.)),
@@ -304,6 +306,45 @@ async fn activated_popup_takes_the_keyboard_of_its_parent(cx: &mut AsyncApp) {
             .unwrap();
         wait_until_active(next, true, cx).await;
         assert_eq!(active(cx), Some(next.into()));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test(window_manager)]
+async fn popup_that_passes_the_keyboard_on_at_once_hears_of_it(cx: &mut AsyncApp) {
+    let parent = open_managed_window(cx).await;
+    wait_until_active(parent, true, cx).await;
+    let mut popups = Vec::new();
+    for _ in 0..2 {
+        popups.push(
+            open_popup(dropdown(parent, false), size(px(160.), px(90.)), cx)
+                .await
+                .unwrap(),
+        );
+    }
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let _subscription = popups[0]
+        .update(cx, |_, window, cx| {
+            let heard = heard.clone();
+            cx.observe_window_activation(window, move |_, window, _| {
+                heard.borrow_mut().push(window.is_window_active());
+            })
+        })
+        .unwrap();
+
+    cx.update(|cx| {
+        for popup in &popups {
+            popup
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+        }
+    });
+    wait_until_active(popups[1], true, cx).await;
+    assert_eq!(*heard.borrow(), [true, false]);
+    for popup in popups.into_iter().rev() {
+        popup
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
     }
 }
 

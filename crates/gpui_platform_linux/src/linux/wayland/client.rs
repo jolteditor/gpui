@@ -621,6 +621,21 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
+    /// The window that gets what is typed: the one with the compositor's keyboard focus or one of
+    /// its popups.
+    pub(super) fn keyboard_window(&self) -> Option<WaylandWindowStatePtr> {
+        let window = self.keyboard_focused_window.as_ref()?;
+        Some(self.keyboard_window_of(window))
+    }
+
+    fn keyboard_window_of(&self, window: &WaylandWindowStatePtr) -> WaylandWindowStatePtr {
+        window
+            .keyboard_popup()
+            .and_then(|popup| self.windows.get(&popup))
+            .unwrap_or(window)
+            .clone()
+    }
+
     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
@@ -783,7 +798,7 @@ impl WaylandClientStatePtr {
         text_input.enable();
         text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
         let mut cursor_rectangle = None;
-        if let Some(window) = state.keyboard_focused_window.clone() {
+        if let Some(window) = state.keyboard_window() {
             drop(state);
             if let Some(area) = window.get_ime_area() {
                 let area = ImeCursorRectangle::from(area);
@@ -806,6 +821,34 @@ impl WaylandClientStatePtr {
             text_input.disable();
             text_input.commit();
         }
+    }
+
+    /// Drops text that is being composed, as the window it was meant for lost the keyboard.
+    pub(super) fn reset_composition(&self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if let Some(compose) = &mut state.compose_state {
+            compose.reset();
+        }
+        state.pre_edit_text.take();
+        state.ime_pre_edit.take();
+        state.ime_pre_edit_range.take();
+        let composing = state.composing;
+        drop(state);
+        // text_input_v3 has nothing like a reset. The next frame of the window that has the
+        // keyboard enables it again.
+        if composing {
+            self.disable_ime();
+        }
+    }
+
+    pub(super) fn has_keyboard_focus(&self, window: &WaylandWindowStatePtr) -> bool {
+        let client = self.get_client();
+        let state = client.borrow();
+        state
+            .keyboard_focused_window
+            .as_ref()
+            .is_some_and(|focused| focused.ptr_eq(window))
     }
 
     pub(super) fn ime_enabled(&self) -> Option<bool> {
@@ -837,7 +880,7 @@ impl WaylandClientStatePtr {
         };
         state.modifiers = event.modifiers;
         state.capslock = event.capslock;
-        let window = state.keyboard_focused_window.clone();
+        let window = state.keyboard_window();
         drop(state);
         if let Some(window) = window {
             // wl_keyboard.enter is followed by a modifiers snapshot. Activate with
@@ -1615,9 +1658,8 @@ impl WaylandConnection {
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
-            .borrow_mut()
-            .keyboard_focused_window
-            .as_ref()
+            .borrow()
+            .keyboard_window()
             .map(|window| window.handle())
     }
 
@@ -2156,7 +2198,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     state.repeat.current_keycode = None;
                     state.modifiers = Modifiers::none();
                     state.capslock = Capslock::default();
-                    let window = state.keyboard_focused_window.clone();
+                    let window = state.keyboard_window();
                     let clear_pre_edit = state.pre_edit_text.take().is_some();
                     drop(state);
                     if clear_pre_edit && let Some(window) = window {
@@ -2178,7 +2220,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.enter_token = Some(());
             }
             wl_keyboard::Event::Leave { surface, .. } => {
-                let keyboard_focused_window = get_window(&mut state, &surface.id());
+                let keyboard_window = get_window(&mut state, &surface.id())
+                    .map(|window| state.keyboard_window_of(&window));
                 state.keyboard_focused_window = None;
                 state.enter_token.take();
                 state.keymap.mask = None;
@@ -2188,7 +2231,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.repeat.current_id += 1;
                 state.restore_cursor_after_hide();
 
-                if let Some(window) = keyboard_focused_window {
+                if let Some(window) = keyboard_window {
                     if let Some(ref mut compose) = state.compose_state {
                         compose.reset();
                     }
@@ -2235,7 +2278,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     );
                 }
 
-                let focused_window = state.keyboard_focused_window.clone();
+                let focused_window = state.keyboard_window();
                 let Some(focused_window) = focused_window else {
                     return;
                 };
@@ -2318,15 +2361,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     };
                                     let state = client.borrow();
                                     let is_repeating = id == state.repeat.current_id
-                                        && state.repeat.current_keycode.is_some()
-                                        && state.keyboard_focused_window.is_some();
+                                        && state.repeat.current_keycode.is_some();
 
-                                    if !is_repeating || rate == 0 {
+                                    let Some(focused_window) = state
+                                        .keyboard_window()
+                                        .filter(|_| is_repeating && rate != 0)
+                                    else {
                                         return TimeoutAction::Drop;
-                                    }
-
-                                    let focused_window =
-                                        state.keyboard_focused_window.as_ref().unwrap().clone();
+                                    };
 
                                     drop(state);
                                     focused_window.handle_input(input.clone());
@@ -2420,7 +2462,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             }
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.composing = false;
-                let Some(window) = state.keyboard_focused_window.clone() else {
+                let Some(window) = state.keyboard_window() else {
                     return;
                 };
 
@@ -2457,7 +2499,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             zwp_text_input_v3::Event::Done { serial } => {
                 let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
                 state.serial_tracker.update(SerialKind::InputMethod, serial);
-                let Some(window) = state.keyboard_focused_window.clone() else {
+                let Some(window) = state.keyboard_window() else {
                     return;
                 };
 
@@ -2672,7 +2714,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
-                        if let Some(window) = state.keyboard_focused_window.clone() {
+                        if let Some(window) = state.keyboard_window() {
                             if state.composing && state.text_input.is_some() {
                                 drop(state);
                                 // text_input_v3 don't have something like a reset function
@@ -2721,6 +2763,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 first_mouse: state.enter_token.take().is_some(),
                             });
                             drop(state);
+                            window.focus_on_press();
                             window.handle_input(input);
                         }
                     }

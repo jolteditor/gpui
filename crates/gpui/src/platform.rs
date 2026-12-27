@@ -1568,6 +1568,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_shadow(&self, _shadow: Option<ClientShadow>) {}
     fn set_app_id(&mut self, _app_id: &str) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+    fn set_corner_clip(&self, _radii: Corners<Pixels>) {}
 
     /// The regions of this window currently obscured or reserved by the
     /// system. Zero on platforms without such regions.

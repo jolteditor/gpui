@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, Corners, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch,
+    ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -68,6 +68,7 @@ struct GlobalParams {
     quad_count: u32,
     premultiplied_alpha: u32,
     pad: u32,
+    corner_clip: [f32; 4],
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -133,6 +134,7 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    corner_clip: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
 }
 
@@ -221,6 +223,7 @@ struct WgpuRendererCore {
     uses_texture_instance_data: bool,
     rendering_params: RenderingParameters,
     is_bgr: bool,
+    corner_clip: Corners<ScaledPixels>,
     dual_source_blending: bool,
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
@@ -261,6 +264,7 @@ pub struct WgpuRenderer {
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
     is_bgr: bool,
+    corner_clip: Corners<ScaledPixels>,
     failed_frame_count: u32,
     device_errors: Arc<DeviceErrorState>,
     observed_error_generation: u64,
@@ -567,6 +571,7 @@ impl WgpuRenderer {
             opaque_alpha_mode,
             max_texture_size,
             is_bgr: false,
+            corner_clip: Corners::default(),
             failed_frame_count: 0,
             device_errors: Arc::clone(context.errors()),
             observed_error_generation: 0,
@@ -1033,6 +1038,35 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let keep_source_alpha = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::SrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let corner_clip = create_pipeline(
+            "corner_clip",
+            "vs_corner_clip",
+            "fs_corner_clip",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: Some(wgpu::BlendState {
+                    color: keep_source_alpha,
+                    alpha: keep_source_alpha,
+                }),
+                write_mask: if premultiplied_alpha {
+                    wgpu::ColorWrites::ALL
+                } else {
+                    wgpu::ColorWrites::ALPHA
+                },
+            })],
+            false,
+            &shader_module,
+        );
+
         WgpuPipelines {
             quads,
             opaque_quads,
@@ -1043,6 +1077,7 @@ impl WgpuRendererCore {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            corner_clip,
             premultiplied_alpha,
         }
     }
@@ -1080,6 +1115,15 @@ impl WgpuRenderer {
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
+        }
+    }
+
+    /// Clips what's drawn to a rectangle with the drawable's size and these corner radii. It
+    /// shows on a transparent surface only.
+    pub fn set_corner_clip(&mut self, radii: Corners<ScaledPixels>) {
+        self.corner_clip = radii;
+        if let Some(core) = self.core_mut() {
+            core.corner_clip = radii;
         }
     }
 
@@ -1389,6 +1433,7 @@ impl WgpuRendererCore {
             uses_texture_instance_data,
             rendering_params,
             is_bgr: false,
+            corner_clip: Corners::default(),
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
@@ -1499,6 +1544,12 @@ impl WgpuRendererCore {
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
             pad: 0,
+            corner_clip: [
+                self.corner_clip.top_left.0,
+                self.corner_clip.top_right.0,
+                self.corner_clip.bottom_right.0,
+                self.corner_clip.bottom_left.0,
+            ],
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -1656,6 +1707,17 @@ impl WgpuRendererCore {
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
                 }
+            }
+            if self.corner_clip != Corners::default() {
+                // In front of every quad's depth.
+                pass.set_viewport(0.0, 0.0, viewport_width, viewport_height, 1.0, 1.0);
+                // The shader reads no instances, but the pipeline's layout has them.
+                self.draw_instances(
+                    &instance_bindings.quads,
+                    &self.resources().pipelines.corner_clip,
+                    0..4,
+                    &mut pass,
+                );
             }
             if let Some(queries) = queries {
                 queries.pass_ending(&mut pass);
@@ -2343,6 +2405,7 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
+        let corner_clip = self.corner_clip;
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -2353,6 +2416,7 @@ impl WgpuRenderer {
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);
+        self.set_corner_clip(corner_clip);
 
         log::info!("GPU recovery complete");
         Ok(())
@@ -2977,7 +3041,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "bench-support"))]
+    #[cfg(target_os = "linux")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         let bounds = Bounds {
             origin: Point {
@@ -3066,6 +3130,63 @@ mod tests {
         }
 
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn corner_clip_cuts_off_everything_outside_of_the_corners() -> anyhow::Result<()> {
+        const SIDE: usize = 32;
+        const RADIUS: f32 = 10.0;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        // More than one quad, so that the clip has to be in front of all of them.
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
+        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 5.0, gpui::red()));
+        scene.finish();
+        let size = device_size(SIDE as i32, SIDE as i32);
+        let full = renderer.render_scene_to_image(&scene, size)?;
+
+        // Only the bottom left corner stays square.
+        renderer.core.corner_clip = Corners {
+            bottom_left: ScaledPixels(0.0),
+            ..Corners::all(ScaledPixels(RADIUS))
+        };
+        let clipped = renderer.render_scene_to_image(&scene, size)?;
+        let premultiplied = renderer.core.resources().pipelines.premultiplied_alpha;
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let at = (y * SIDE + x) * 4;
+                let (before, after) = (
+                    &full.as_bytes()[at..at + 4],
+                    &clipped.as_bytes()[at..at + 4],
+                );
+                let to_center = |position: usize| {
+                    let to_side = position.min(SIDE - 1 - position) as f32 + 0.5;
+                    (RADIUS - to_side).max(0.0)
+                };
+                let is_square = x < SIDE / 2 && y >= SIDE / 2;
+                let distance = to_center(x).hypot(to_center(y)) - RADIUS;
+                let kept = if is_square {
+                    1.0
+                } else {
+                    (0.5 - distance).clamp(0.0, 1.0)
+                };
+                for channel in 0..4 {
+                    let kept = if channel == 3 || premultiplied {
+                        kept
+                    } else {
+                        1.0
+                    };
+                    let expected = before[channel] as f32 * kept;
+                    assert!(
+                        (after[channel] as f32 - expected).abs() <= 1.0,
+                        "channel {channel} at {x}, {y}: {} instead of {expected}",
+                        after[channel]
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

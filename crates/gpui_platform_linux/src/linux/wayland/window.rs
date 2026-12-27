@@ -125,6 +125,7 @@ pub(super) struct WaylandWindowState {
     input_handler: Option<PlatformInputHandler>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
+    corner_clip: Corners<Pixels>,
     fullscreen: bool,
     maximized: bool,
     /// `Hidden` while the `xdg_toplevel` `suspended` state (xdg-shell v6) is set.
@@ -692,6 +693,7 @@ impl WaylandWindowState {
             input_handler: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
+            corner_clip: Corners::default(),
             fullscreen: false,
             maximized: false,
             visibility: WindowVisibility::Visible,
@@ -720,6 +722,7 @@ impl WaylandWindowState {
     pub(super) fn is_transparent(&self) -> bool {
         self.decorations == WindowDecorations::Client
             || self.background_appearance != WindowBackgroundAppearance::Opaque
+            || self.corner_clip != Corners::default()
     }
 
     fn update_subpixel_layout(&mut self) {
@@ -2003,6 +2006,15 @@ impl PlatformWindow for WaylandWindow {
         self.0.request_redraw();
     }
 
+    fn set_corner_clip(&self, radii: Corners<Pixels>) {
+        let mut state = self.borrow_mut();
+        if radii != state.corner_clip {
+            state.corner_clip = radii;
+            update_window(state);
+            self.0.request_redraw();
+        }
+    }
+
     fn background_appearance(&self) -> WindowBackgroundAppearance {
         self.borrow().background_appearance
     }
@@ -2103,6 +2115,8 @@ impl PlatformWindow for WaylandWindow {
         let Some(renderer) = &mut state.renderer else {
             return gpui::DrawOutcome::Presented;
         };
+
+        renderer.set_corner_clip(state.corner_clip.scale(state.scale));
 
         if renderer.device_lost() {
             let raw_window = RawWindow {
@@ -2496,9 +2510,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
 
     // Client decorations include transparent shadows and antialiased corners,
     // so don't promise the compositor an opaque region.
-    if state.background_appearance == WindowBackgroundAppearance::Opaque
-        && state.decorations == WindowDecorations::Server
-    {
+    if opaque {
         region.add(
             area.origin.x,
             area.origin.y,

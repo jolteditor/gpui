@@ -774,7 +774,7 @@ mod tests {
     use futures::{FutureExt as _, StreamExt as _, stream::FusedStream as _};
     use std::cell::{Cell, RefCell};
     use std::mem::DropGuard;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
     struct StreamEmitter;
@@ -1447,6 +1447,7 @@ mod tests {
                 directories: true,
                 multiple: true,
                 prompt: None,
+                directory: Some(PathBuf::from("/start")),
             })
         });
         assert!(cx.platform().did_prompt_for_paths());
@@ -1456,6 +1457,7 @@ mod tests {
             let selected = selected.clone();
             move |options| {
                 assert!(options.multiple);
+                assert_eq!(options.directory.as_deref(), Some(Path::new("/start")));
                 Some(selected)
             }
         });
@@ -1473,6 +1475,7 @@ mod tests {
                 directories: false,
                 multiple: false,
                 prompt: None,
+                directory: None,
             })
         });
 

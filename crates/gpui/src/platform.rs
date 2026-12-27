@@ -3431,6 +3431,8 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+    /// The folder to start in, instead of the one that the system chooses (usually the last one used)
+    pub directory: Option<PathBuf>,
 }
 
 /// What kind of prompt styling to show

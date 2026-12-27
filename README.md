@@ -6,6 +6,7 @@ This is [GPUI](https://github.com/zed-industries/gpui) with changes that the cod
 |---|---|
 | Windows: a click on a popup that was opened without the focus leaves the focus where it is | Branch [`windows-popup-focus`](https://github.com/jolteditor/gpui/tree/windows-popup-focus) |
 | Wayland: `Window::set_client_shadow` gives a window or popup a shadow | Branch [`wayland-window-shadow`](https://github.com/jolteditor/gpui/tree/wayland-window-shadow) |
+| Linux: `Window::set_corner_clip` rounds a window's corners | Branch [`linux-corner-clip`](https://github.com/jolteditor/gpui/tree/linux-corner-clip) |
 | Wayland: closing a popup closes the popups opened from it first, where the desktop ended the app before | GPUI's pull request [871](https://github.com/zed-industries/gpui/pull/871) by Agustin Bustos Cazaux, still open |
 | macOS and Windows: `WindowKind::AnchoredPopup` | GPUI's pull request [1019](https://github.com/zed-industries/gpui/pull/1019) by 황인성, still open |
 

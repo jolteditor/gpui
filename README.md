@@ -7,10 +7,12 @@ This is [GPUI](https://github.com/zed-industries/gpui) with changes that the cod
 | Windows: a click on a popup that was opened without the focus leaves the focus where it is | Branch [`windows-popup-focus`](https://github.com/jolteditor/gpui/tree/windows-popup-focus) |
 | Wayland: `Window::set_client_shadow` gives a window or popup a shadow | Branch [`wayland-window-shadow`](https://github.com/jolteditor/gpui/tree/wayland-window-shadow) |
 | Linux: `Window::set_corner_clip` rounds a window's corners | Branch [`linux-corner-clip`](https://github.com/jolteditor/gpui/tree/linux-corner-clip) |
+| X11: `WindowKind::AnchoredPopup` | Branch [`x11-anchored-popups`](https://github.com/jolteditor/gpui/tree/x11-anchored-popups), on top of pull request 1019 |
+| Wayland: a popup without a grab can have the keyboard, with `Window::activate_window` | Branch [`wayland-popup-keyboard`](https://github.com/jolteditor/gpui/tree/wayland-popup-keyboard), on top of `x11-anchored-popups` |
 | Wayland: closing a popup closes the popups opened from it first, where the desktop ended the app before | GPUI's pull request [871](https://github.com/zed-industries/gpui/pull/871) by Agustin Bustos Cazaux, still open |
 | macOS and Windows: `WindowKind::AnchoredPopup` | GPUI's pull request [1019](https://github.com/zed-industries/gpui/pull/1019) by 황인성, still open |
 
-Each change of our own has a branch on top of GPUI's `main`. The tags `jolt-YYYY-MM-DD` are the states that versions of Jolt are built from. [Jolt's documentation](https://github.com/jolteditor/jolt/blob/master/docs/architecture.md#our-gpui) says how this is kept up to date. For anything but Jolt, use GPUI itself, whose own README follows.
+Each change of our own has a branch on top of GPUI's `main` or of the change it needs. The tags `jolt-YYYY-MM-DD` are the states that versions of Jolt are built from. [Jolt's documentation](https://github.com/jolteditor/jolt/blob/master/docs/architecture.md#our-gpui) says how this is kept up to date. For anything but Jolt, use GPUI itself, whose own README follows.
 
 ---
 

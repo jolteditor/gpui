@@ -3,12 +3,12 @@ use std::{cell::Cell, rc::Rc};
 use crate::{
     desktop::window_options,
     test,
-    transition::{open_window, open_with_options},
+    transition::{open_window, open_with_options, wait_for_wayland_presentation},
 };
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Context, Empty, IntoElement, Render, TitlebarOptions,
-    Window, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, AsyncApp, ClientShadow, Context, Empty, IntoElement, Render,
+    TitlebarOptions, Window, WindowOptions, px, size,
 };
 
 #[test]
@@ -118,6 +118,30 @@ async fn closing_releases_the_root_and_window_text_system(cx: &mut AsyncApp) {
         .unwrap();
     assert!(root.upgrade().is_none());
     assert!(text_system.upgrade().is_none());
+}
+
+#[test]
+async fn client_shadow_follows_the_window(cx: &mut AsyncApp) {
+    let window = open_window(cx).await;
+    let shadow = ClientShadow {
+        reach: px(10.),
+        corner_radius: px(10.),
+        opacity: 0.5,
+    };
+    for (shadow, side) in [(Some(shadow), 300.), (None, 200.), (Some(shadow), 1.)] {
+        window
+            .update(cx, |_, window, _| {
+                window.set_client_shadow(shadow);
+                window.resize(size(px(side), px(side)));
+            })
+            .unwrap();
+        wait_for_wayland_presentation(window, cx).await;
+    }
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    // A connection the compositor dropped for a protocol error can't open a window.
+    open_window(cx).await;
 }
 
 struct CountRenders(Rc<Cell<usize>>);

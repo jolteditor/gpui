@@ -31,17 +31,17 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind, shadow::ShadowSurfaces};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Capslock, ClientShadow, Corners, Decorations, DevicePixels,
+    ExternalDragPayload, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -144,6 +144,9 @@ pub(super) struct WaylandWindowState {
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
+    client_shadow: Option<ClientShadow>,
+    /// Created with the first shadow.
+    shadow_surfaces: Option<ShadowSurfaces>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
@@ -700,6 +703,8 @@ impl WaylandWindowState {
             window_controls: WindowControls::default(),
             client_inset: None,
             client_corner_radii: Corners::default(),
+            client_shadow: None,
+            shadow_surfaces: None,
             accesskit_adapter: None,
         })
     }
@@ -741,6 +746,24 @@ impl WaylandWindowState {
         }
         self.display = current_output;
         scale
+    }
+
+    /// Brings the shadow up to date with the window. It shows with the surface's next commit.
+    fn update_shadow(&mut self) {
+        let shadow = self.client_shadow.filter(|_| {
+            self.decorations == WindowDecorations::Client && !self.maximized && !self.fullscreen
+        });
+        if shadow.is_some() && self.shadow_surfaces.is_none() {
+            self.shadow_surfaces = ShadowSurfaces::new(&self.globals, &self.surface);
+        }
+        let geometry = inset_by_tiling(
+            self.bounds.map_origin(|_| px(0.0)),
+            self.inset(),
+            self.tiling,
+        );
+        if let Some(surfaces) = &mut self.shadow_surfaces {
+            surfaces.update(&self.globals, shadow, geometry);
+        }
     }
 
     pub(super) fn inset(&self) -> Pixels {
@@ -823,6 +846,9 @@ impl Drop for WaylandWindow {
         // Surface state might contain xdg_toplevel/xdg_surface which can be destroyed now that
         // decorations are gone. layer_surface has no dependencies.
         state.surface_state.destroy();
+
+        // Subsurfaces must be destroyed before the wl_surface they belong to.
+        state.shadow_surfaces.take();
 
         // Viewport must be destroyed before the wl_surface.
         // See https://wayland.app/protocols/viewporter#wp_viewport
@@ -2075,6 +2101,10 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
+        state.update_shadow();
+        let Some(renderer) = &mut state.renderer else {
+            return gpui::DrawOutcome::Presented;
+        };
         if renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
@@ -2258,6 +2288,15 @@ impl PlatformWindow for WaylandWindow {
         if radii != state.client_corner_radii {
             state.client_corner_radii = radii;
             update_window(state);
+            self.0.request_redraw();
+        }
+    }
+
+    fn set_client_shadow(&self, shadow: Option<ClientShadow>) {
+        let mut state = self.borrow_mut();
+        if shadow != state.client_shadow {
+            state.client_shadow = shadow;
+            drop(state);
             self.0.request_redraw();
         }
     }

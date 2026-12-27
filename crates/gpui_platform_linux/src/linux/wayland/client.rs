@@ -39,7 +39,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -252,6 +252,7 @@ pub(crate) struct Globals {
         Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
     pub(super) wm_base: xdg_wm_base::XdgWmBase,
     pub(super) shm: wl_shm::WlShm,
+    pub(super) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     pub(super) seat: wl_seat::WlSeat,
     pub(super) viewporter: Option<wp_viewporter::WpViewporter>,
     pub(super) fractional_scale_manager:
@@ -300,6 +301,7 @@ impl Globals {
             shm: globals
                 .bind(&qh, 1..=1, ())
                 .context("Wayland compositor does not provide wl_shm")?,
+            subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
             seat,
             // Accept any xdg_wm_base version up to 6, which added the `suspended`
             // toplevel state; older compositors bind at their own version.
@@ -1786,6 +1788,8 @@ delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCurso
 delegate_noop!(WaylandClientStatePtr: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(WaylandClientStatePtr: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_shm::WlShm);
+delegate_noop!(WaylandClientStatePtr: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(WaylandClientStatePtr: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(WaylandClientStatePtr: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WaylandClientStatePtr: ignore wl_buffer::WlBuffer);
 delegate_noop!(WaylandClientStatePtr: ignore wl_region::WlRegion);

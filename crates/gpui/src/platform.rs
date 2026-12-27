@@ -938,6 +938,19 @@ pub enum Decorations {
     },
 }
 
+/// A shadow around a window whose decorations the application draws. See
+/// [`Window::set_client_shadow`](crate::Window::set_client_shadow).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClientShadow {
+    /// How far the shadow reaches beyond the window's edges.
+    pub reach: Pixels,
+    /// The corner radius of the shape that casts the shadow.
+    pub corner_radius: Pixels,
+    /// The shadow's opacity where it's darkest, from 0 to 1. It's about half of that at the
+    /// window's edges.
+    pub opacity: f32,
+}
+
 /// What window controls this platform supports
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct WindowControls {
@@ -1552,6 +1565,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn set_client_inset(&self, _inset: Pixels) {}
+    fn set_client_shadow(&self, _shadow: Option<ClientShadow>) {}
     fn set_app_id(&mut self, _app_id: &str) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
 

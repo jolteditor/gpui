@@ -398,7 +398,7 @@ pub(crate) struct WaylandClientState {
     pub(super) modifiers: Modifiers,
     pub(super) capslock: Capslock,
     axis_source: AxisSource,
-    pub(super) mouse_location: Option<Point<Pixels>>,
+    mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
@@ -907,7 +907,24 @@ impl WaylandClientStatePtr {
     }
 }
 
+/// Where the pointer is for a window. The compositor only tells its place
+/// relative to the surface that it is over, so for all other windows it is
+/// somewhere outside.
+fn pointer_in_window(location: Option<Point<Pixels>>, is_over_window: bool) -> Point<Pixels> {
+    location
+        .filter(|_| is_over_window)
+        .unwrap_or(point(px(-1.), px(-1.)))
+}
+
 impl WaylandClientState {
+    pub(super) fn mouse_position_in(&self, window: &WaylandWindowStatePtr) -> Point<Pixels> {
+        let focused_window = self.mouse_focused_window.as_ref();
+        pointer_in_window(
+            self.mouse_location,
+            focused_window.is_some_and(|focused_window| focused_window.ptr_eq(window)),
+        )
+    }
+
     fn hide_cursor_until_mouse_moves(&mut self) {
         if self.cursor_hidden_window.is_some() {
             return;
@@ -3415,6 +3432,15 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn the_pointer_is_outside_of_windows_it_is_not_over() {
+        let location = point(px(70.), px(21.));
+        assert_eq!(pointer_in_window(Some(location), true), location);
+        let window = gpui::Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        assert!(!window.contains(&pointer_in_window(Some(location), false)));
+        assert!(!window.contains(&pointer_in_window(None, false)));
     }
 
     #[test]

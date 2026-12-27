@@ -1109,6 +1109,20 @@ impl WaylandWindowStatePtr {
             before.handle_ime(ImeInput::DeleteText);
             before.update_focused();
         }
+        // A popup that has already passed the keyboard on still hears that it had it, as it may
+        // close on losing it.
+        let owner = self.keyboard_owner();
+        let now = owner.keyboard_window();
+        let keyboard_window = client
+            .try_get_client()
+            .and_then(|client| client.borrow().keyboard_window());
+        if !owner.ptr_eq(self)
+            && !now.ptr_eq(self)
+            && keyboard_window.is_some_and(|window| window.ptr_eq(&now))
+            && self.is_open()
+        {
+            self.set_focused(true);
+        }
         self.update_focused();
     }
 

@@ -5,7 +5,7 @@ use calloop::{
     generic::{FdWrapper, Generic},
 };
 use core::str;
-use gpui::{Capslock, ClipboardKind, GraphicalEnvironment};
+use gpui::{Capslock, ClipboardKind, GraphicalEnvironment, WindowKind};
 use gpui_util::{
     ResultExt as _,
     collections::{FxHashMap, FxHashSet},
@@ -901,6 +901,27 @@ impl X11Client {
         }
     }
 
+    /// Drops text that is being composed, as the window it was meant for lost the keyboard.
+    pub(super) fn reset_composition(&self) {
+        let mut state = self.0.borrow_mut();
+        if let Some(compose_state) = state.compose_state.as_mut() {
+            compose_state.reset();
+        }
+        state.pre_edit_text.take();
+        drop(state);
+        self.reset_ime();
+    }
+
+    pub(super) fn has_x_focus(&self, window: xproto::Window) -> bool {
+        self.0.borrow().keyboard_focused_window == Some(window)
+    }
+
+    /// The window that gets what is typed: the one with the X focus or one of its popups.
+    fn keyboard_window(&self) -> Option<X11WindowStatePtr> {
+        let focused_window = self.0.borrow().keyboard_focused_window?;
+        Some(self.get_window(focused_window)?.keyboard_window())
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
@@ -1112,18 +1133,18 @@ impl X11Client {
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
-                window.set_active(true);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
                 drop(state);
+                window.keyboard_window().update_active();
                 self.enable_ime();
             }
             Event::FocusOut(event) => {
-                let window = self.get_window(event.event)?;
-                window.set_active(false);
+                let focused_window = self.get_window(event.event)?;
+                let window = focused_window.keyboard_window();
                 let mut state = self.0.borrow_mut();
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
@@ -1134,8 +1155,13 @@ impl X11Client {
                 state.pre_edit_text.take();
                 state.restore_cursor_after_hide();
                 drop(state);
+                window.update_active();
                 self.reset_ime();
                 window.handle_ime(ImeInput::DeleteText);
+                // A window manager's shortcut takes the focus only for a moment.
+                if event.mode != xproto::NotifyMode::GRAB {
+                    focused_window.dismiss_grabs();
+                }
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1182,7 +1208,7 @@ impl X11Client {
                     state.last_capslock_changed_event = capslock;
                     drop(state);
 
-                    let focused_window = self.get_window(focused_window_id)?;
+                    let focused_window = self.get_window(focused_window_id)?.keyboard_window();
                     focused_window.handle_input(PlatformInput::ModifiersChanged(
                         ModifiersChangedEvent {
                             modifiers,
@@ -1196,7 +1222,7 @@ impl X11Client {
                 }
             }
             Event::KeyPress(event) => {
-                let window = self.get_window(event.event)?;
+                let window = self.get_window(event.event)?.keyboard_window();
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_state(event.state);
@@ -1260,7 +1286,7 @@ impl X11Client {
                 }));
             }
             Event::KeyRelease(event) => {
-                let window = self.get_window(event.event)?;
+                let window = self.get_window(event.event)?.keyboard_window();
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_state(event.state);
@@ -1283,6 +1309,7 @@ impl X11Client {
             }
             Event::XinputButtonPress(event) => {
                 let window = self.get_window(event.event)?;
+                let keyboard_window = self.keyboard_window().unwrap_or_else(|| window.clone());
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
@@ -1296,14 +1323,14 @@ impl X11Client {
                 if state.composing && state.ximc.is_some() {
                     drop(state);
                     self.reset_ime();
-                    window.handle_ime(ImeInput::UnmarkText);
+                    keyboard_window.handle_ime(ImeInput::UnmarkText);
                     state = self.0.borrow_mut();
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {
                         compose_state.reset();
                     }
                     drop(state);
-                    window.handle_ime(ImeInput::CommitOnPointerPress(text));
+                    keyboard_window.handle_ime(ImeInput::CommitOnPointerPress(text));
                     state = self.0.borrow_mut();
                 }
                 match button_or_scroll_from_event_detail(event.detail) {
@@ -1326,6 +1353,7 @@ impl X11Client {
                         let current_count = state.current_count;
 
                         drop(state);
+                        window.focus_on_press();
                         window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
                             button,
                             position,
@@ -1612,6 +1640,7 @@ impl X11Client {
             log::error!("bug: Failed to get window for XIM commit");
             return None;
         };
+        let window = window.keyboard_window();
         let mut state = self.0.borrow_mut();
         state.composing = false;
         drop(state);
@@ -1624,6 +1653,7 @@ impl X11Client {
             log::error!("bug: Failed to get window for XIM preedit");
             return None;
         };
+        let window = window.keyboard_window();
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
@@ -1729,10 +1759,19 @@ impl X11Client {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
-        let parent_window = state
-            .keyboard_focused_window
-            .and_then(|focused_window| state.windows.get(&focused_window))
-            .map(|w| w.window.clone());
+        // Popups name their parent explicitly. Floating windows and dialogs are parented to the
+        // focused window.
+        let parent_window = if let WindowKind::AnchoredPopup(options) = &params.kind {
+            state
+                .windows
+                .values()
+                .find(|window| window.handle() == options.parent)
+        } else {
+            state
+                .keyboard_focused_window
+                .and_then(|focused_window| state.windows.get(&focused_window))
+        }
+        .map(|w| w.window.clone());
         let x_window = state
             .xcb_connection
             .generate_id()
@@ -1791,6 +1830,8 @@ impl X11Client {
         };
 
         state.windows.insert(x_window, window_ref);
+        drop(state);
+        window.0.focus_if_grabbing();
         Ok(Box::new(window))
     }
 
@@ -1901,13 +1942,8 @@ impl X11Client {
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
-        let state = self.0.borrow();
-        state.keyboard_focused_window.and_then(|focused_window| {
-            state
-                .windows
-                .get(&focused_window)
-                .map(|window| window.handle())
-        })
+        self.keyboard_window()
+            .map(|window| window.state.borrow().handle)
     }
 
     pub(crate) fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {

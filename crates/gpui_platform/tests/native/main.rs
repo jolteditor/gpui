@@ -18,7 +18,6 @@ cfg_select! {
         #[path = "../desktop/mod.rs"]
         mod desktop;
         mod bounds;
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
         mod popup;
         mod runner;
         mod state;

@@ -1306,12 +1306,23 @@ impl X11WindowStatePtr {
     /// Tells this window and the one that had the keyboard `before` it who has it now.
     fn tell_keyboard_moved(&self, before: Option<&Self>) {
         let client = self.state.borrow().client.get_client();
-        if let Some(client) = client {
+        if let Some(client) = &client {
             client.reset_composition();
         }
         if let Some(before) = before.filter(|before| before.is_open()) {
             before.handle_ime(ImeInput::DeleteText);
             before.update_active();
+        }
+        // A popup that has already passed the keyboard on still hears that it had it, as it may
+        // close on losing it.
+        let toplevel = self.toplevel();
+        if !toplevel.is(self)
+            && !toplevel.keyboard_window().is(self)
+            && client.is_some_and(|client| client.has_x_focus(toplevel.x_window))
+            && self.is_open()
+            && !std::mem::replace(&mut self.state.borrow_mut().active, true)
+        {
+            self.set_active(true);
         }
         self.update_active();
     }

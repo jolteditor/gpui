@@ -7,9 +7,12 @@ use crate::{
 };
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, ClientShadow, Context, Empty, IntoElement, Render,
-    TitlebarOptions, Window, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, AsyncApp, Bounds, ClientShadow, Context, Empty, EmptyView,
+    IntoElement, Render, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions, point,
+    popup::{PopupNotSupportedError, PopupOptions},
+    px, size,
 };
+use libtest_mimic::Completion;
 
 #[test]
 async fn window_title_round_trip(cx: &mut AsyncApp) {
@@ -142,6 +145,60 @@ async fn client_shadow_follows_the_window(cx: &mut AsyncApp) {
         .unwrap();
     // A connection the compositor dropped for a protocol error can't open a window.
     open_window(cx).await;
+}
+
+fn popup_options(parent: AnyWindowHandle) -> WindowOptions {
+    WindowOptions {
+        kind: WindowKind::AnchoredPopup(PopupOptions {
+            parent,
+            anchor_rect: Bounds::new(point(px(10.), px(10.)), size(px(20.), px(20.))),
+            anchor: Default::default(),
+            gravity: Default::default(),
+            constraint_adjustment: Default::default(),
+            offset: Default::default(),
+            grab: false,
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(120.), px(80.)),
+        ))),
+        ..window_options()
+    }
+}
+
+#[test]
+async fn closing_a_popup_closes_its_child_popup(cx: &mut AsyncApp) -> Completion {
+    let parent = open_window(cx).await;
+    let popup = match cx
+        .open_window(popup_options(parent.into()), |_, cx| cx.new(|_| EmptyView))
+        .await
+    {
+        Ok(popup) => popup,
+        Err(error) if error.is::<PopupNotSupportedError>() => {
+            return Completion::ignored_with("requires native anchored popups");
+        }
+        Err(error) => panic!("opening popup: {error:#}"),
+    };
+    wait_for_wayland_presentation(popup, cx).await;
+    let child = open_with_options(popup_options(popup.into()), cx).await;
+    let (send, closed) = oneshot::channel();
+    let mut send = Some(send);
+    let _subscription = cx.update(|cx| {
+        cx.on_window_closed(move |_, id| {
+            if id == child.window_id()
+                && let Some(send) = send.take()
+            {
+                let _ = send.send(());
+            }
+        })
+    });
+    popup
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    closed.await.unwrap();
+    // A connection the compositor dropped for a protocol error can't open a window.
+    open_window(cx).await;
+    Completion::Completed
 }
 
 struct CountRenders(Rc<Cell<usize>>);

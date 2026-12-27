@@ -103,6 +103,7 @@ struct InProgressConfigure {
 
 pub(super) struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
+    is_resizable: bool,
     parent: Option<WaylandWindowStatePtr>,
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
@@ -606,6 +607,24 @@ pub(crate) struct WaylandWindowStatePtr {
 }
 
 impl WaylandWindowState {
+    /// Has a window that isn't resizable keep its size. The compositor takes
+    /// the same minimum and maximum as the sign of such a window: it offers no
+    /// resizing, and a tiling one leaves the window floating.
+    fn fix_size(&self, size: Size<Pixels>) {
+        let WaylandSurfaceState::Xdg(xdg_state) = &self.surface_state else {
+            return;
+        };
+        if self.is_resizable || self.maximized || self.fullscreen || self.tiling.is_tiled() {
+            return;
+        }
+        let bounds = Bounds::new(Point::default(), size);
+        let size = inset_by_tiling(bounds, self.inset(), self.tiling)
+            .size
+            .map(|dimension| (f32::from(dimension) as i32).max(1));
+        xdg_state.toplevel.set_min_size(size.width, size.height);
+        xdg_state.toplevel.set_max_size(size.width, size.height);
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
@@ -657,13 +676,15 @@ impl WaylandWindowState {
                 .set_max_size(max_texture_size, max_texture_size);
         }
 
+        let is_resizable = options.is_resizable;
         let title = surface_state
             .toplevel()
             .and(options.titlebar)
             .and_then(|titlebar| titlebar.title)
             .unwrap_or_default();
-        Ok(Self {
+        let this = Self {
             surface_state,
+            is_resizable,
             parent,
             children: FxHashMap::default(),
             surface,
@@ -701,7 +722,9 @@ impl WaylandWindowState {
             client_inset: None,
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
-        })
+        };
+        this.fix_size(bounds.size);
+        Ok(this)
     }
 
     pub(super) fn is_transparent(&self) -> bool {
@@ -1794,6 +1817,7 @@ impl PlatformWindow for WaylandWindow {
             window_geometry.size.width,
             window_geometry.size.height,
         );
+        state.fix_size(size);
 
         state
             .globals
@@ -2248,6 +2272,7 @@ impl PlatformWindow for WaylandWindow {
         let mut state = self.borrow_mut();
         if Some(inset) != state.client_inset {
             state.client_inset = Some(inset);
+            state.fix_size(state.bounds.size);
             update_window(state);
             self.0.request_redraw();
         }

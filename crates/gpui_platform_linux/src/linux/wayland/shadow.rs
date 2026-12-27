@@ -222,14 +222,17 @@ impl Shape {
         let columns = (0..outer.width)
             .map(|x| self.blur(outer.height, |y| rows[y * outer.width + x]))
             .collect::<Vec<_>>();
+        // The sums are exact, since coverages are multiples of 1/64. Dividing only once keeps
+        // the result independent of the window's size.
+        let summed = (2 * self.reach).pow(2) as f32;
         (0..outer.height)
             .flat_map(|y| columns.iter().map(move |column| column[y]))
-            .map(|value| (value * self.opacity * 255.) as u8)
+            .map(|sum| (sum / summed * self.opacity * 255.) as u8)
             .collect()
     }
 
-    /// The average of the `2 * reach` values around each value. That's one fewer after it than
-    /// before it, so the shadow is a pixel shorter on the left and at the top.
+    /// The sum of the `2 * reach` values around each value. That's one fewer after it than before
+    /// it, so the shadow is a pixel shorter on the left and at the top.
     fn blur(self, len: usize, value: impl Fn(usize) -> f32) -> Vec<f32> {
         let mut sums = Vec::with_capacity(len + 1);
         let mut sum = 0.;
@@ -242,7 +245,7 @@ impl Shape {
             .map(|index| {
                 let start = index.saturating_sub(self.reach);
                 let end = (index + self.reach).min(len);
-                (sums[end] - sums[start]) / (2 * self.reach) as f32
+                sums[end] - sums[start]
             })
             .collect()
     }

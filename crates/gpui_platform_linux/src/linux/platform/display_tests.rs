@@ -29,7 +29,89 @@ fn isolated_display_input_and_clipboard() {
     });
 }
 
-async fn exercise_display(cx: &mut AsyncApp) {
+#[cfg(feature = "x11")]
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_clipboard_of_a_busy_program() {
+    use x11rb::{
+        COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE,
+        connection::Connection as _,
+        protocol::{
+            Event,
+            xproto::{
+                ConnectionExt as _, CreateWindowAux, EventMask, PropMode, SELECTION_NOTIFY_EVENT,
+                SelectionNotifyEvent, WindowClass,
+            },
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
+        Box::pin(async move {
+            assert_isolated_display(cx);
+            let (program, screen) = x11rb::connect(None).unwrap();
+            let atom = |name: &str| {
+                let cookie = program.intern_atom(false, name.as_bytes()).unwrap();
+                cookie.reply().unwrap().atom
+            };
+            let (clipboard, text) = (atom("CLIPBOARD"), atom("UTF8_STRING"));
+            let window = program.generate_id().unwrap();
+            program
+                .create_window(
+                    COPY_DEPTH_FROM_PARENT,
+                    window,
+                    program.setup().roots[screen].root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    COPY_FROM_PARENT,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap();
+            program
+                .set_selection_owner(window, clipboard, CURRENT_TIME)
+                .unwrap();
+            program.sync().unwrap();
+
+            // The program answers only after this returns, so this can't wait for it.
+            let read = cx.update(|cx| cx.read_clipboard_async(ClipboardKind::Standard));
+            loop {
+                let Event::SelectionRequest(request) = program.wait_for_event().unwrap() else {
+                    continue;
+                };
+                let answers = request.target == text;
+                if answers {
+                    let (to, property) = (request.requestor, request.property);
+                    program
+                        .change_property8(PropMode::REPLACE, to, property, text, TEXT.as_bytes())
+                        .unwrap();
+                }
+                let notify = SelectionNotifyEvent {
+                    response_type: SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: request.time,
+                    requestor: request.requestor,
+                    selection: request.selection,
+                    target: request.target,
+                    property: if answers { request.property } else { NONE },
+                };
+                program
+                    .send_event(false, request.requestor, EventMask::NO_EVENT, notify)
+                    .unwrap();
+                program.flush().unwrap();
+                if answers {
+                    break;
+                }
+            }
+            assert_eq!(read.await, Ok(Some(ClipboardItem::new_string(TEXT.into()))));
+        })
+    });
+}
+
+fn assert_isolated_display(cx: &mut AsyncApp) -> &'static str {
     // Neither --ignored nor the window manager opt-in authorizes global input.
     let compositor = cx.update(|cx| cx.compositor_name());
     let display = match compositor {
@@ -42,7 +124,11 @@ async fn exercise_display(cx: &mut AsyncApp) {
         std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
         std::env::var(display).unwrap()
     );
+    compositor
+}
 
+async fn exercise_display(cx: &mut AsyncApp) {
+    let compositor = assert_isolated_display(cx);
     let (events, mut received) = mpsc::unbounded();
     let handle = open_window(cx, point(px(40.), px(40.)), move |focus| Probe {
         focus,

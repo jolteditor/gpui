@@ -26,6 +26,9 @@ pub(super) struct Popup {
     position: Point<Pixels>,
     /// The place on the screen last asked for, until the server reports it.
     requested: Option<Point<DevicePixels>>,
+    /// Whether the application has moved the popup through the window's raw handle, which gpui then
+    /// leaves in its place.
+    moved: bool,
     /// Whether the popup gets the keyboard when it is pressed. A popup without a grab does so once
     /// the application has activated it.
     pub(super) takes_keyboard: bool,
@@ -47,9 +50,9 @@ impl Popup {
             options,
             position: Point::default(),
             requested: None,
+            moved: false,
         };
         let bounds = popup.place(parent, size)?;
-        popup.requested = None;
         Ok((popup, bounds))
     }
 
@@ -61,8 +64,31 @@ impl Popup {
         self.position
     }
 
-    /// Finds where the popup goes on the screen with a new size.
-    pub(super) fn place(
+    /// Finds the bounds to ask for with a new size, or none if the popup, which is at `current`
+    /// now, has them already.
+    pub(super) fn resize(
+        &mut self,
+        parent: &X11WindowStatePtr,
+        size: Size<Pixels>,
+        current: Bounds<Pixels>,
+        scale_factor: f32,
+    ) -> anyhow::Result<Option<Bounds<DevicePixels>>> {
+        let bounds = if self.moved {
+            let origin = parent.state.borrow().bounds().origin + self.position;
+            Bounds::new(origin, size.map(|length| length.max(px(1.))))
+        } else {
+            self.place(parent, size)?
+        }
+        .to_device_pixels(scale_factor);
+        // The server reports no change if there is none.
+        if self.requested.is_none() && bounds == current.to_device_pixels(scale_factor) {
+            return Ok(None);
+        }
+        self.requested = Some(bounds.origin);
+        Ok(Some(bounds))
+    }
+
+    fn place(
         &mut self,
         parent: &X11WindowStatePtr,
         size: Size<Pixels>,
@@ -94,34 +120,42 @@ impl Popup {
             .to_pixels(scale_factor),
         );
         self.position = bounds.origin - origin;
-        self.requested = Some(to_device_pixels(bounds.origin, scale_factor));
         Ok(bounds)
     }
 
-    /// Finds the place on the screen for a parent that has moved to `origin`.
+    /// Finds the place to ask for once the parent has moved to `origin`, or none if the popup, which
+    /// is at `current` now, is there already.
     pub(super) fn follow(
         &mut self,
         origin: Point<Pixels>,
+        current: Point<Pixels>,
         scale_factor: f32,
-    ) -> Point<DevicePixels> {
+    ) -> Option<Point<DevicePixels>> {
         let place = to_device_pixels(origin + self.position, scale_factor);
+        if self.requested.is_none() && place == to_device_pixels(current, scale_factor) {
+            return None;
+        }
         self.requested = Some(place);
-        place
+        Some(place)
     }
 
-    /// The server has the popup at `origin` now, with its parent at `parent_origin`. If gpui didn't
-    /// ask for that, the application has moved the popup through the window's raw handle.
+    /// The server has the popup at `origin` now, with its parent at `parent_origin`.
     pub(super) fn moved(
         &mut self,
         origin: Point<Pixels>,
         parent_origin: Point<Pixels>,
         scale_factor: f32,
     ) {
+        let place = to_device_pixels(origin, scale_factor);
         match self.requested {
-            Some(place) if place == to_device_pixels(origin, scale_factor) => self.requested = None,
+            Some(requested) if requested == place => self.requested = None,
             // The answer to an earlier request.
             Some(_) => {}
-            None => self.position = origin - parent_origin,
+            None if to_device_pixels(parent_origin + self.position, scale_factor) == place => {}
+            None => {
+                self.position = origin - parent_origin;
+                self.moved = true;
+            }
         }
     }
 }

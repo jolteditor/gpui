@@ -1,3 +1,18 @@
+# GPUI for Jolt
+
+This is [GPUI](https://github.com/zed-industries/gpui) with changes that the code editor [Jolt](https://github.com/jolteditor/jolt) needs. The default branch, `jolt`, is GPUI's `main` as of [dae5f999](https://github.com/zed-industries/gpui/commit/dae5f999) (26 December 2026) with these merged in:
+
+| Change | From |
+|---|---|
+| Windows: a click on a popup that was opened without the focus leaves the focus where it is | Branch [`windows-popup-focus`](https://github.com/jolteditor/gpui/tree/windows-popup-focus) |
+| Wayland: `Window::set_client_shadow` gives a window or popup a shadow | Branch [`wayland-window-shadow`](https://github.com/jolteditor/gpui/tree/wayland-window-shadow) |
+| Wayland: closing a popup closes the popups opened from it first, where the desktop ended the app before | GPUI's pull request [871](https://github.com/zed-industries/gpui/pull/871) by Agustin Bustos Cazaux, still open |
+| macOS and Windows: `WindowKind::AnchoredPopup` | GPUI's pull request [1019](https://github.com/zed-industries/gpui/pull/1019) by 황인성, still open |
+
+Each change of our own has a branch on top of GPUI's `main`. The tags `jolt-YYYY-MM-DD` are the states that versions of Jolt are built from. [Jolt's documentation](https://github.com/jolteditor/jolt/blob/master/docs/architecture.md#our-gpui) says how this is kept up to date. For anything but Jolt, use GPUI itself, whose own README follows.
+
+---
+
 # GPUI
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)

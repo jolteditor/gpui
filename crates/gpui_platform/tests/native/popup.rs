@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use crate::transition::open_managed_window;
 use crate::{
     desktop::window_options,
     test,
@@ -13,6 +15,7 @@ use gpui::{
     popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOptions},
     px, size,
 };
+use libtest_mimic::Completion;
 
 const ANCHOR_RECT: Bounds<Pixels> = Bounds {
     origin: point(px(120.), px(100.)),
@@ -69,8 +72,16 @@ fn bounds(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) -> Bounds<Pixels> 
     handle.update(cx, |_, window, _| window.bounds()).unwrap()
 }
 
+/// Whether the application can tell where its popups are.
+fn places_popups(cx: &mut AsyncApp) -> bool {
+    cx.update(|cx| cx.compositor_name()) != "Wayland"
+}
+
 #[test]
-async fn popup_opens_at_its_anchor(cx: &mut AsyncApp) {
+async fn popup_opens_at_its_anchor(cx: &mut AsyncApp) -> Completion {
+    if !places_popups(cx) {
+        return Completion::ignored_with("the compositor places popups");
+    }
     let parent = open_window(cx).await;
     let popup = open_popup(dropdown(parent, false), size(px(160.), px(90.)), cx)
         .await
@@ -82,10 +93,14 @@ async fn popup_opens_at_its_anchor(cx: &mut AsyncApp) {
             size(px(160.), px(90.))
         )
     );
+    Completion::Completed
 }
 
 #[test]
-async fn resizing_a_popup_places_it_again(cx: &mut AsyncApp) {
+async fn resizing_a_popup_places_it_again(cx: &mut AsyncApp) -> Completion {
+    if !places_popups(cx) {
+        return Completion::ignored_with("the compositor places popups");
+    }
     let parent = open_window(cx).await;
     let options = PopupOptions {
         anchor: PopupAnchor::TopLeft,
@@ -111,10 +126,14 @@ async fn resizing_a_popup_places_it_again(cx: &mut AsyncApp) {
     )
     .await;
     assert_eq!(placed.origin, content_origin + point(px(20.), px(30.)));
+    Completion::Completed
 }
 
 #[test]
-async fn popup_follows_its_parent_when_the_parent_is_resized(cx: &mut AsyncApp) {
+async fn popup_follows_its_parent_when_the_parent_is_resized(cx: &mut AsyncApp) -> Completion {
+    if !places_popups(cx) {
+        return Completion::ignored_with("the compositor places popups");
+    }
     let parent = open_window(cx).await;
     let popup = open_popup(dropdown(parent, false), size(px(160.), px(90.)), cx)
         .await
@@ -145,10 +164,14 @@ async fn popup_follows_its_parent_when_the_parent_is_resized(cx: &mut AsyncApp) 
         bounds(popup, cx).origin - content_origin(parent, cx),
         offset
     );
+    Completion::Completed
 }
 
 #[test]
-async fn popup_ignores_window_states(cx: &mut AsyncApp) {
+async fn popup_ignores_window_states(cx: &mut AsyncApp) -> Completion {
+    if !places_popups(cx) {
+        return Completion::ignored_with("the compositor places popups");
+    }
     let parent = open_window(cx).await;
     let requested = size(px(160.), px(90.));
     let options = WindowOptions {
@@ -186,10 +209,14 @@ async fn popup_ignores_window_states(cx: &mut AsyncApp) {
     .await;
     assert_eq!(frame.origin, placed.origin);
     assert!(!maximized && !fullscreen);
+    Completion::Completed
 }
 
 #[test]
-async fn grabbing_popup_needs_a_grabbing_parent_popup(cx: &mut AsyncApp) {
+async fn grabbing_popup_needs_a_grabbing_parent_popup(cx: &mut AsyncApp) -> Completion {
+    if !places_popups(cx) {
+        return Completion::ignored_with("the compositor places popups");
+    }
     let parent = open_window(cx).await;
     let passive = open_popup(dropdown(parent, false), size(px(160.), px(90.)), cx)
         .await
@@ -206,10 +233,14 @@ async fn grabbing_popup_needs_a_grabbing_parent_popup(cx: &mut AsyncApp) {
     open_popup(dropdown(grabbing, true), size(px(160.), px(90.)), cx)
         .await
         .unwrap();
+    Completion::Completed
 }
 
 #[test]
-async fn closing_a_window_closes_its_popups(cx: &mut AsyncApp) {
+async fn closing_a_window_closes_its_popups(cx: &mut AsyncApp) -> Completion {
+    if !places_popups(cx) {
+        return Completion::ignored_with("the compositor places popups");
+    }
     let parent = open_window(cx).await;
     let popup = open_popup(dropdown(parent, true), size(px(160.), px(90.)), cx)
         .await
@@ -240,4 +271,61 @@ async fn closing_a_window_closes_its_popups(cx: &mut AsyncApp) {
         .unwrap();
     let closed = closed.take(3).collect::<Vec<_>>().await;
     assert!(closed.contains(&id(popup)) && closed.contains(&id(nested)));
+    Completion::Completed
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test(window_manager)]
+async fn activated_popup_takes_the_keyboard_of_its_parent(cx: &mut AsyncApp) {
+    let parent = open_managed_window(cx).await;
+    wait_until_active(parent, true, cx).await;
+    let popup = open_popup(dropdown(parent, false), size(px(160.), px(90.)), cx)
+        .await
+        .unwrap();
+    let nested = open_popup(dropdown(popup, false), size(px(160.), px(90.)), cx)
+        .await
+        .unwrap();
+    let active = |cx: &mut AsyncApp| cx.update(|cx| cx.active_window());
+    assert_eq!(active(cx), Some(parent.into()));
+
+    for window in [popup, nested] {
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        wait_until_active(window, true, cx).await;
+        assert_eq!(active(cx), Some(window.into()));
+    }
+    wait_until_active(popup, false, cx).await;
+    wait_until_active(parent, false, cx).await;
+
+    for (closed, next) in [(nested, popup), (popup, parent)] {
+        closed
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        wait_until_active(next, true, cx).await;
+        assert_eq!(active(cx), Some(next.into()));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+async fn wait_until_active(handle: WindowHandle<EmptyView>, active: bool, cx: &mut AsyncApp) {
+    let (send, changed) = oneshot::channel();
+    let subscription = handle
+        .update(cx, |_, window, cx| {
+            if window.is_window_active() == active {
+                return None;
+            }
+            let mut send = Some(send);
+            Some(cx.observe_window_activation(window, move |_, window, _| {
+                if window.is_window_active() == active
+                    && let Some(send) = send.take()
+                {
+                    let _ = send.send(());
+                }
+            }))
+        })
+        .unwrap();
+    if let Some(_subscription) = subscription {
+        changed.await.unwrap();
+    }
 }

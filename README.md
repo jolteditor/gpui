@@ -10,6 +10,7 @@ This is [GPUI](https://github.com/zed-industries/gpui) with changes that the cod
 | X11: `WindowKind::AnchoredPopup` | Branch [`x11-anchored-popups`](https://github.com/jolteditor/gpui/tree/x11-anchored-popups), on top of pull request 1019 |
 | Wayland: a popup without a grab can have the keyboard, with `Window::activate_window` | Branch [`wayland-popup-keyboard`](https://github.com/jolteditor/gpui/tree/wayland-popup-keyboard), on top of `x11-anchored-popups` |
 | Linux: `read_clipboard_async` doesn't wait on the main thread for a program that is slow to answer | Branch [`linux-clipboard-async`](https://github.com/jolteditor/gpui/tree/linux-clipboard-async) |
+| Wayland: a window that the pointer isn't over no longer takes its place in another window for its own | Branch [`wayland-mouse-position`](https://github.com/jolteditor/gpui/tree/wayland-mouse-position) |
 | `PathPromptOptions::directory`: the folder that the system's open dialog starts in | Branch [`open-dialog-folder`](https://github.com/jolteditor/gpui/tree/open-dialog-folder) |
 | Wayland: closing a popup closes the popups opened from it first, where the desktop ended the app before | GPUI's pull request [871](https://github.com/zed-industries/gpui/pull/871) by Agustin Bustos Cazaux, still open |
 | macOS and Windows: `WindowKind::AnchoredPopup` | GPUI's pull request [1019](https://github.com/zed-industries/gpui/pull/1019) by 황인성, still open |

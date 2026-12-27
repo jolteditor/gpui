@@ -2,6 +2,7 @@ use std::{os::windows::ffi::OsStrExt as _, path::Path, sync::LazyLock};
 
 use anyhow::Result;
 use itertools::Itertools;
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use windows::Win32::{
     Foundation::{HANDLE, HGLOBAL, HWND, POINT},
     System::{
@@ -467,13 +468,21 @@ fn log_unsupported_clipboard_formats() {
     }
 }
 
-struct ClipboardGuard;
+/// Windows refuses to open the clipboard while another thread has it open, so
+/// a write has to wait for a read that runs on another thread. A thread may
+/// open it again: Windows can call a window procedure while a read waits.
+static CLIPBOARD_THREAD: ReentrantMutex<()> = ReentrantMutex::new(());
+
+struct ClipboardGuard {
+    _thread: ReentrantMutexGuard<'static, ()>,
+}
 
 impl ClipboardGuard {
     fn open(owner: Option<HWND>) -> Option<Self> {
+        let thread = CLIPBOARD_THREAD.lock();
         // SAFETY: Writers supply the live platform HWND; readers need no owner.
         match unsafe { OpenClipboard(owner) } {
-            Ok(()) => Some(Self),
+            Ok(()) => Some(Self { _thread: thread }),
             Err(e) => {
                 log::error!("Failed to open clipboard: {e}");
                 None
@@ -525,7 +534,16 @@ impl Drop for LockedGlobal {
 mod tests {
     use super::*;
     use crate::util::ComApartment;
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    use windows::Win32::{
+        Foundation::{LPARAM, LRESULT, WPARAM},
+        System::Com::COINIT_APARTMENTTHREADED,
+        UI::WindowsAndMessaging::*,
+    };
+    use windows::core::w;
 
     fn files(paths: &[&str]) -> ClipboardEntry {
         ClipboardEntry::ExternalPaths(ExternalPaths(
@@ -706,7 +724,117 @@ mod tests {
         assert!(actual.bytes().starts_with(image.bytes()));
         let after = ClipboardItem::new_string("after".into());
         write_to_clipboard(after.clone());
+        assert_eq!(read_from_clipboard(None), Some(after.clone()));
+
+        let owner = SlowOwner::new();
+        let start = Instant::now();
+        let read = platform.read_clipboard_async(gpui::ClipboardKind::Standard);
+        assert!(start.elapsed() < SlowOwner::DELAY / 2);
+        // A write during that read waits for it instead of getting lost.
+        owner.asked.recv().unwrap();
+        write_to_clipboard(after.clone());
         assert_eq!(read_from_clipboard(None), Some(after));
+        let slow = ClipboardItem::new_string(SlowOwner::TEXT.into());
+        assert_eq!(futures::executor::block_on(read).unwrap(), Some(slow));
+    }
+
+    /// Another program that takes its time to hand over what was copied in it.
+    struct SlowOwner {
+        asked: mpsc::Receiver<()>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        window: isize,
+    }
+
+    impl SlowOwner {
+        const DELAY: Duration = Duration::from_secs(1);
+        const TEXT: &str = "slow";
+
+        fn new() -> Self {
+            let (ask, asked) = mpsc::channel();
+            let (ready, window) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                // SAFETY: The window and what its procedure points to live until
+                // the loop below ends, which is on the same thread.
+                unsafe {
+                    let class = WNDCLASSW {
+                        lpfnWndProc: Some(Self::procedure),
+                        lpszClassName: w!("GPUI::SlowClipboardOwner"),
+                        ..Default::default()
+                    };
+                    RegisterClassW(&class);
+                    let window = CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        class.lpszClassName,
+                        None,
+                        WINDOW_STYLE(0),
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    SetWindowLongPtrW(window, GWLP_USERDATA, &raw const ask as isize);
+                    {
+                        let _clip = ClipboardGuard::open(Some(window)).unwrap();
+                        EmptyClipboard().unwrap();
+                        // Without data: Windows asks for it when it is needed.
+                        SetClipboardData(CF_UNICODETEXT.0 as u32, None).ok();
+                    }
+                    ready.send(window.0 as isize).unwrap();
+                    let mut message = MSG::default();
+                    while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+            });
+            Self {
+                asked,
+                thread: Some(thread),
+                window: window.recv().unwrap(),
+            }
+        }
+
+        unsafe extern "system" fn procedure(
+            window: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            // SAFETY: The user data is the sender in `new`, and the clipboard is
+            // open for this window while Windows asks it for data.
+            unsafe {
+                match message {
+                    WM_RENDERFORMAT => {
+                        let ask =
+                            GetWindowLongPtrW(window, GWLP_USERDATA) as *const mpsc::Sender<()>;
+                        (*ask).send(()).ok();
+                        std::thread::sleep(Self::DELAY);
+                        let text = Self::TEXT.encode_utf16().chain([0]).collect_vec();
+                        let global = std::mem::ManuallyDrop::new(global_bytes(&text).unwrap());
+                        SetClipboardData(wparam.0 as u32, Some(HANDLE(global.0))).unwrap();
+                        LRESULT(0)
+                    }
+                    WM_CLOSE => {
+                        PostQuitMessage(0);
+                        LRESULT(0)
+                    }
+                    _ => DefWindowProcW(window, message, wparam, lparam),
+                }
+            }
+        }
+    }
+
+    impl Drop for SlowOwner {
+        fn drop(&mut self) {
+            // SAFETY: The window lives until its thread gets this message.
+            unsafe { PostMessageW(Some(HWND(self.window as _)), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+                .ok();
+            self.thread.take().unwrap().join().ok();
+        }
     }
 
     const GIF: &[u8] = b"GIF89a\x02\0\x02\0\x80\0\0\xff\0\0\0\0\0\

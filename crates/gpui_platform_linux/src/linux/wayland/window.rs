@@ -107,6 +107,13 @@ pub(super) struct WaylandWindowState {
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
+    /// Where a popup is, relative to its parent's window geometry.
+    popup_position: Point<Pixels>,
+    /// Whether this window gets the keyboard when it is pressed. A popup without a grab does so
+    /// once the application has activated it.
+    takes_keyboard: bool,
+    /// The popup that gets what is typed in this window, which has the keyboard focus for it.
+    keyboard_popup: Option<ObjectId>,
     pub(super) surface: wl_surface::WlSurface,
     title: String,
     app_id: Option<String>,
@@ -674,10 +681,17 @@ impl WaylandWindowState {
             .and(options.titlebar)
             .and_then(|titlebar| titlebar.title)
             .unwrap_or_default();
+        let takes_keyboard = match &surface_state {
+            WaylandSurfaceState::Popup(popup) => popup.options.grab,
+            WaylandSurfaceState::Xdg(_) | WaylandSurfaceState::LayerShell(_) => true,
+        };
         Ok(Self {
             surface_state,
             parent,
             children: FxHashMap::default(),
+            popup_position: Point::default(),
+            takes_keyboard,
+            keyboard_popup: None,
             surface,
             title: title.to_string(),
             app_id: options.app_id,
@@ -825,6 +839,7 @@ pub(crate) struct WaylandWindow(pub(super) WaylandWindowStatePtr);
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
+        self.0.return_keyboard();
         self.0.frame_loop.set(FrameLoop::Parked);
         self.0.dismiss_child_popups();
 
@@ -1019,6 +1034,138 @@ impl WaylandWindowStatePtr {
     pub(crate) fn is_blocked(&self) -> bool {
         let state = self.state.borrow();
         state.children.values().any(|&blocking| blocking)
+    }
+
+    fn is_open(&self) -> bool {
+        let (client, surface) = {
+            let state = self.state.borrow();
+            (state.client.try_get_client(), state.surface.id())
+        };
+        client.is_some_and(|client| get_window(&mut client.borrow_mut(), &surface).is_some())
+    }
+
+    /// The parent of a popup without a grab, which the compositor doesn't give the keyboard to.
+    fn parent_with_keyboard(&self) -> Option<Self> {
+        let state = self.state.borrow();
+        match &state.surface_state {
+            WaylandSurfaceState::Popup(popup) if !popup.options.grab => state.parent.clone(),
+            _ => None,
+        }
+    }
+
+    /// The window that has the compositor's keyboard focus for this one: itself, or for a popup
+    /// without a grab the nearest window below it that isn't one.
+    fn keyboard_owner(&self) -> Self {
+        let mut owner = self.clone();
+        while let Some(parent) = owner.parent_with_keyboard() {
+            owner = parent;
+        }
+        owner
+    }
+
+    /// Where this window's surface is in that of its keyboard owner.
+    fn position_in_keyboard_owner(&self) -> Point<Pixels> {
+        let mut position = Point::default();
+        let mut window = self.clone();
+        while let Some(parent) = window.parent_with_keyboard() {
+            position += parent.window_geometry().origin + window.state.borrow().popup_position
+                - window.window_geometry().origin;
+            window = parent;
+        }
+        position
+    }
+
+    /// The popup that gets what is typed while this window has the compositor's keyboard focus.
+    pub(super) fn keyboard_popup(&self) -> Option<ObjectId> {
+        self.state.borrow().keyboard_popup.clone()
+    }
+
+    /// The window that gets what is typed while this one has the compositor's keyboard focus.
+    fn keyboard_window(&self) -> Self {
+        let client = self.state.borrow().client.try_get_client();
+        self.keyboard_popup()
+            .and_then(|popup| get_window(&mut client?.borrow_mut(), &popup))
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// Gives this window the keyboard of its owner. Returns the window that had it before, if that
+    /// is another one. Neither has been told yet.
+    fn take_keyboard(&self) -> Option<Self> {
+        let owner = self.keyboard_owner();
+        let before = owner.keyboard_window();
+        let popup = (!owner.ptr_eq(self)).then(|| self.surface().id());
+        owner.state.borrow_mut().keyboard_popup = popup;
+        (!before.ptr_eq(self)).then_some(before)
+    }
+
+    /// Tells this window and the one that had the keyboard `before` it who has it now.
+    fn tell_keyboard_moved(&self, before: Option<&Self>) {
+        let client = self.state.borrow().client.clone();
+        if client.try_get_client().is_none() {
+            return;
+        }
+        client.reset_composition();
+        if let Some(before) = before.filter(|before| before.is_open()) {
+            before.handle_ime(ImeInput::DeleteText);
+            before.update_focused();
+        }
+        self.update_focused();
+    }
+
+    /// Moves the keyboard to this window if the application lets it have that on a press.
+    pub(super) fn focus_on_press(&self) {
+        if self.state.borrow().takes_keyboard
+            && !self.is_blocked()
+            && let Some(before) = self.take_keyboard()
+        {
+            self.tell_keyboard_moved(Some(&before));
+        }
+    }
+
+    /// Moves the keyboard to this window from inside of the application, which hears of it later.
+    fn focus(&self) {
+        self.state.borrow_mut().takes_keyboard = true;
+        if let Some(before) = self.take_keyboard() {
+            let this = self.clone();
+            let executor = self.state.borrow().globals.executor.clone();
+            executor
+                .spawn(async move { this.tell_keyboard_moved(Some(&before)) })
+                .detach();
+        }
+    }
+
+    /// Gives the keyboard back to the nearest window below a popup that is about to close.
+    fn return_keyboard(&self) {
+        let owner = self.keyboard_owner();
+        if owner.ptr_eq(self) || !owner.keyboard_window().ptr_eq(self) {
+            return;
+        }
+        let mut next = self.parent_with_keyboard();
+        while let Some(window) = &next {
+            let takes_keyboard = window.state.borrow().takes_keyboard;
+            if takes_keyboard && window.is_open() {
+                break;
+            }
+            next = window.parent_with_keyboard();
+        }
+        let Some(next) = next else { return };
+        next.take_keyboard();
+        let executor = self.state.borrow().globals.executor.clone();
+        executor
+            .spawn(async move { next.tell_keyboard_moved(None) })
+            .detach();
+    }
+
+    /// Tells this window whether it is the active one, if that has changed.
+    fn update_focused(&self) {
+        let client = self.state.borrow().client.try_get_client();
+        let is_focused = client.is_some_and(|client| {
+            let window = client.borrow().keyboard_window();
+            window.is_some_and(|window| window.ptr_eq(self))
+        });
+        if self.is_open() {
+            self.set_focused(is_focused);
+        }
     }
 
     pub(crate) fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
@@ -1420,9 +1567,15 @@ impl WaylandWindowStatePtr {
     // Returns `true` if the popup should be closed.
     pub(crate) fn handle_popup_event(&self, event: xdg_popup::Event) -> bool {
         match event {
-            // Only the size is needed, the position is the compositor's. The following
-            // xdg_surface.configure applies the change.
-            xdg_popup::Event::Configure { width, height, .. } => {
+            // The position is the compositor's, and only input methods need it. The following
+            // xdg_surface.configure applies the size.
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                self.state.borrow_mut().popup_position = Point::new(px(x as f32), px(y as f32));
                 let size = if width <= 0 || height <= 0 {
                     None
                 } else {
@@ -1532,11 +1685,15 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<Pixels>> {
+        // The input method knows only the surface with the keyboard focus.
+        let offset = self.position_in_keyboard_owner();
         let mut state = self.state.borrow_mut();
         let mut bounds: Option<Bounds<Pixels>> = None;
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            bounds = input_handler.ime_candidate_bounds();
+            bounds = input_handler
+                .ime_candidate_bounds()
+                .map(|bounds| bounds + offset);
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
         bounds
@@ -1922,7 +2079,13 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
-        let state = self.borrow();
+        self.0.focus();
+        let owner = self.0.keyboard_owner();
+        let is_popup = !owner.ptr_eq(&self.0);
+        let state = owner.state.borrow();
+        if is_popup && state.client.has_keyboard_focus(&owner) {
+            return;
+        }
         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
         {
             let token = activation.get_activation_token(
@@ -2347,11 +2510,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let state = self.borrow();
-        if !state.active {
+        if !self.borrow().active {
             return;
         }
-        state.client.update_ime_position(bounds);
+        let bounds = bounds + self.0.position_in_keyboard_owner();
+        self.borrow().client.update_ime_position(bounds);
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

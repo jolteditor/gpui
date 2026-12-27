@@ -9,6 +9,7 @@ This is [GPUI](https://github.com/zed-industries/gpui) with changes that the cod
 | Linux: `Window::set_corner_clip` rounds a window's corners | Branch [`linux-corner-clip`](https://github.com/jolteditor/gpui/tree/linux-corner-clip) |
 | X11: `WindowKind::AnchoredPopup` | Branch [`x11-anchored-popups`](https://github.com/jolteditor/gpui/tree/x11-anchored-popups), on top of pull request 1019 |
 | Wayland: a popup without a grab can have the keyboard, with `Window::activate_window` | Branch [`wayland-popup-keyboard`](https://github.com/jolteditor/gpui/tree/wayland-popup-keyboard), on top of `x11-anchored-popups` |
+| `PathPromptOptions::directory`: the folder that the system's open dialog starts in | Branch [`open-dialog-folder`](https://github.com/jolteditor/gpui/tree/open-dialog-folder) |
 | Wayland: closing a popup closes the popups opened from it first, where the desktop ended the app before | GPUI's pull request [871](https://github.com/zed-industries/gpui/pull/871) by Agustin Bustos Cazaux, still open |
 | macOS and Windows: `WindowKind::AnchoredPopup` | GPUI's pull request [1019](https://github.com/zed-industries/gpui/pull/1019) by 황인성, still open |
 

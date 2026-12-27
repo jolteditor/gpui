@@ -2058,12 +2058,9 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        self.borrow()
-            .client
-            .get_client()
-            .borrow()
-            .mouse_location
-            .unwrap_or_default()
+        let client = self.borrow().client.get_client();
+        let client = client.borrow();
+        client.mouse_position_in(&self.0)
     }
 
     fn modifiers(&self) -> Modifiers {

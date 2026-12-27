@@ -844,15 +844,6 @@ impl WaylandClientStatePtr {
         }
     }
 
-    pub(super) fn has_keyboard_focus(&self, window: &WaylandWindowStatePtr) -> bool {
-        let client = self.get_client();
-        let state = client.borrow();
-        state
-            .keyboard_focused_window
-            .as_ref()
-            .is_some_and(|focused| focused.ptr_eq(window))
-    }
-
     pub(super) fn ime_enabled(&self) -> Option<bool> {
         let client = self.get_client();
         client.borrow().ime_enabled

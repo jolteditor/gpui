@@ -53,7 +53,8 @@ pub struct PopupOptions {
     ///
     /// A popup without a grab leaves the keyboard with its parent. On Linux,
     /// [`Window::activate_window`](crate::Window::activate_window) hands it to the popup, which
-    /// gives it back when it closes or when its parent is pressed.
+    /// gives it back when it closes or when its parent is pressed. That doesn't activate the
+    /// parent if the user is in another window.
     ///
     /// Automatic dismissal only covers input aimed at other applications. A click elsewhere in
     /// your own application still reaches it as usual, so closing the popup in that case is up

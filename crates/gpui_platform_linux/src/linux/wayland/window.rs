@@ -2020,12 +2020,11 @@ impl PlatformWindow for WaylandWindow {
 
     fn activate(&self) {
         self.0.focus();
-        let owner = self.0.keyboard_owner();
-        let is_popup = !owner.ptr_eq(&self.0);
-        let state = owner.state.borrow();
-        if is_popup && state.client.has_keyboard_focus(&owner) {
+        // The compositor activates only the window that the popup belongs to.
+        if self.0.parent_with_keyboard().is_some() {
             return;
         }
+        let state = self.borrow();
         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
         {
             let token = activation.get_activation_token(

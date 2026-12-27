@@ -81,6 +81,7 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         match msg {
+            WM_MOUSEACTIVATE if !self.activates_on_click => Some(MA_NOACTIVATE as isize),
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
             // The GPUI event is dispatched in between, so a click handler runs while `active_window` is still

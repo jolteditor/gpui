@@ -221,6 +221,8 @@ pub(crate) struct WindowsWindowInner {
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
     hide_title_bar: bool,
+    /// Whether a click makes this the active window.
+    activates_on_click: bool,
     is_movable: bool,
     is_resizable: bool,
     is_minimizable: bool,
@@ -580,6 +582,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
+            activates_on_click: context.activates_on_click,
             is_movable: context.is_movable,
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
@@ -819,6 +822,7 @@ struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
+    activates_on_click: bool,
     display: WindowsDisplay,
     is_movable: bool,
     is_resizable: bool,
@@ -993,6 +997,8 @@ impl WindowResources {
             inner: None,
             handle,
             hide_title_bar,
+            // A menu or a completion list leaves the keyboard with the window it belongs to.
+            activates_on_click: params.focus || params.kind != WindowKind::PopUp,
             display: if fullscreen { target } else { display },
             is_movable: params.is_movable,
             is_resizable: params.is_resizable,
@@ -3519,6 +3525,43 @@ mod tests {
                     SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(0)));
                 }
                 anyhow::ensure!(hit_tests.get() == 0);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn click_activates_all_but_popups_opened_without_focus() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MA_ACTIVATE, MA_NOACTIVATE, SendMessageW, WM_MOUSEACTIVATE,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform,
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                for (kind, focus, expected) in [
+                    (WindowKind::Normal, false, MA_ACTIVATE),
+                    (WindowKind::PopUp, true, MA_ACTIVATE),
+                    (WindowKind::PopUp, false, MA_NOACTIVATE),
+                ] {
+                    let options = WindowOptions {
+                        kind,
+                        focus,
+                        show: false,
+                        ..Default::default()
+                    };
+                    let window = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                    let hwnd = window.update(cx, |_, window, _| window_hwnd(window))?;
+                    // SAFETY: The window is live on this UI thread, and the message carries no pointers.
+                    let answer = unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None) };
+                    anyhow::ensure!(answer.0 == expected as isize);
+                    window.update(cx, |_, window, _| window.remove_window())?;
+                }
                 Ok(())
             },
         )?

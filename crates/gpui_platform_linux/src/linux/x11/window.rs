@@ -7,12 +7,11 @@ use gpui::{
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
     ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
-use gpui_util::{ResultExt, collections::FxHashSet, maybe};
+use gpui_util::{ResultExt, collections::FxHashMap, maybe};
 use raw_window_handle as rwh;
 use x11rb::{
     connection::Connection,
@@ -30,7 +29,7 @@ use x11rb::{
 
 use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, popup::Popup};
 
 x11rb::atom_manager! {
     #[cfg_attr(test, derive(Default))]
@@ -75,6 +74,7 @@ x11rb::atom_manager! {
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
         _NET_WM_WINDOW_TYPE_DIALOG,
+        _NET_WM_WINDOW_TYPE_POPUP_MENU,
         _NET_WM_STATE_MODAL,
         _NET_WM_SYNC,
         _NET_SUPPORTED,
@@ -299,7 +299,14 @@ impl WmState {
 pub(crate) struct X11WindowState {
     title: String,
     parent: Option<X11WindowStatePtr>,
-    children: FxHashSet<xproto::Window>,
+    /// Child windows mapped to whether they block this window's input (dialogs block, popups
+    /// don't). Children are closed before this window closes.
+    children: FxHashMap<xproto::Window, bool>,
+    popup: Option<Popup>,
+    /// The popup that gets what is typed in this window, which has the X focus for it.
+    keyboard_popup: Option<xproto::Window>,
+    /// Whether this window was last told that it is the active one.
+    active: bool,
     client: X11ClientStatePtr,
     executor: ForegroundExecutor,
     atoms: XcbAtoms,
@@ -502,7 +509,7 @@ impl X11WindowState {
         executor: ForegroundExecutor,
         gpu_context: gpui_renderer_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
-        params: WindowParams,
+        mut params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
         net_moveresize_supported_by_screen: &[bool],
@@ -515,15 +522,22 @@ impl X11WindowState {
         supports_xinput_gestures: bool,
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
-        // Native popups are not implemented on X11 yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = params.kind {
-            return Err(PopupNotSupportedError.into());
-        }
-
-        let x_screen_index = params
+        let mut x_screen_index = params
             .display_id
             .map_or(x_main_screen_index, |did| u64::from(did) as usize);
+
+        let popup = if let WindowKind::AnchoredPopup(options) = &params.kind {
+            let parent = parent_window
+                .as_ref()
+                .context("popup parent window not found")?;
+            x_screen_index = parent.state.borrow().x_screen_index;
+            let size = params.window_bounds.get_bounds().size;
+            let (popup, bounds) = Popup::new(options.clone(), parent, size)?;
+            params.window_bounds = WindowBounds::Windowed(bounds);
+            Some(popup)
+        } else {
+            None
+        };
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
@@ -552,7 +566,7 @@ impl X11WindowState {
             // https://stackoverflow.com/questions/43218127/x11-xlib-xcb-creating-a-window-requires-border-pixel-if-specifying-colormap-wh
             .border_pixel(visual_set.black_pixel)
             .colormap(colormap)
-            .override_redirect((params.kind == WindowKind::PopUp) as u32)
+            .override_redirect((params.kind == WindowKind::PopUp || popup.is_some()) as u32)
             .event_mask(
                 xproto::EventMask::EXPOSURE
                     | xproto::EventMask::STRUCTURE_NOTIFY
@@ -656,7 +670,23 @@ impl X11WindowState {
                 )?;
             }
 
-            if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
+            if popup.is_some() {
+                check_reply(
+                    || "X11 ChangeProperty32 setting window type for anchored popup failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::REPLACE,
+                        x_window,
+                        atoms._NET_WM_WINDOW_TYPE,
+                        xproto::AtomEnum::ATOM,
+                        &[atoms._NET_WM_WINDOW_TYPE_POPUP_MENU],
+                    ),
+                )?;
+            }
+
+            if params.kind == WindowKind::Floating
+                || params.kind == WindowKind::Dialog
+                || popup.is_some()
+            {
                 if let Some(parent_window) = parent_window.as_ref().map(|w| w.x_window) {
                     // WM_TRANSIENT_FOR hint indicating the main application window. For floating windows, we set
                     // a parent window (WM_TRANSIENT_FOR) such that the window manager knows where to
@@ -675,10 +705,10 @@ impl X11WindowState {
                 }
             }
 
-            let parent = if params.kind == WindowKind::Dialog
+            let parent = if (params.kind == WindowKind::Dialog || popup.is_some())
                 && let Some(parent) = parent_window
             {
-                parent.add_child(x_window);
+                parent.add_child(x_window, popup.is_none());
 
                 Some(parent)
             } else {
@@ -851,6 +881,7 @@ impl X11WindowState {
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
             let supports_net_moveresize_window = params.kind != WindowKind::PopUp
+                && popup.is_none()
                 && net_moveresize_supported_by_screen
                     .get(x_screen_index)
                     .copied()
@@ -859,7 +890,10 @@ impl X11WindowState {
             Ok(Self {
                 title: title.unwrap_or_default().to_string(),
                 parent,
-                children: FxHashSet::default(),
+                children: FxHashMap::default(),
+                popup,
+                keyboard_popup: None,
+                active: false,
                 client,
                 executor,
                 display,
@@ -911,6 +945,7 @@ pub(crate) struct X11Window(pub(super) X11WindowStatePtr);
 
 impl Drop for X11Window {
     fn drop(&mut self) {
+        self.0.return_keyboard();
         let mut state = self.0.state.borrow_mut();
 
         if let Some(parent) = state.parent.as_ref() {
@@ -1180,20 +1215,261 @@ impl X11WindowStatePtr {
         Ok(())
     }
 
-    pub(crate) fn add_child(&self, child: xproto::Window) {
+    pub(crate) fn add_child(&self, child: xproto::Window, blocking: bool) {
         let mut state = self.state.borrow_mut();
-        state.children.insert(child);
+        state.children.insert(child, blocking);
     }
 
     pub(crate) fn is_blocked(&self) -> bool {
         let state = self.state.borrow();
-        !state.children.is_empty()
+        state.children.values().any(|&blocking| blocking)
+    }
+
+    /// The connection, root window, scale factor and size that this window's popups are placed by.
+    pub(super) fn placement(&self) -> (Rc<XCBConnection>, xproto::Window, f32, Size<Pixels>) {
+        let state = self.state.borrow();
+        (
+            self.xcb.clone(),
+            state.x_root_window,
+            state.scale_factor,
+            state.content_size(),
+        )
+    }
+
+    /// Whether a popup of this window may grab the input.
+    pub(super) fn takes_popup_grab(&self) -> bool {
+        let state = self.state.borrow();
+        state.popup.as_ref().is_none_or(Popup::grabs)
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        self.x_window == other.x_window
+    }
+
+    fn is_open(&self) -> bool {
+        let client = self.state.borrow().client.get_client();
+        client.is_some_and(|client| client.get_window(self.x_window).is_some())
+    }
+
+    /// The window that a popup is a child of.
+    fn popup_parent(&self) -> Option<Self> {
+        let state = self.state.borrow();
+        state.popup.as_ref().and(state.parent.clone())
+    }
+
+    /// The window that a popup belongs to in the end, which has the X focus for it.
+    fn toplevel(&self) -> Self {
+        let mut toplevel = self.clone();
+        while let Some(parent) = toplevel.popup_parent() {
+            toplevel = parent;
+        }
+        toplevel
+    }
+
+    /// Where a popup is in the window that it belongs to in the end.
+    fn position_in_toplevel(&self) -> Point<Pixels> {
+        let mut position = Point::default();
+        let mut window = Some(self.clone());
+        while let Some(current) = window {
+            if let Some(popup) = &current.state.borrow().popup {
+                position += popup.position();
+            }
+            window = current.popup_parent();
+        }
+        position
+    }
+
+    /// The window that gets what is typed while this one has the X focus: itself or a popup.
+    pub(super) fn keyboard_window(&self) -> Self {
+        let (popup, client) = {
+            let state = self.state.borrow();
+            (state.keyboard_popup, state.client.get_client())
+        };
+        popup
+            .and_then(|popup| client?.get_window(popup))
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// Gives this window the keyboard of the window that it belongs to. Returns the one that had it
+    /// before, if that is another one. Neither has been told yet.
+    fn take_keyboard(&self) -> Option<Self> {
+        let toplevel = self.toplevel();
+        let before = toplevel.keyboard_window();
+        toplevel.state.borrow_mut().keyboard_popup = (!toplevel.is(self)).then_some(self.x_window);
+        (!before.is(self)).then_some(before)
+    }
+
+    /// Tells this window and the one that had the keyboard `before` it who has it now.
+    fn tell_keyboard_moved(&self, before: Option<&Self>) {
+        let client = self.state.borrow().client.get_client();
+        if let Some(client) = client {
+            client.reset_composition();
+        }
+        if let Some(before) = before.filter(|before| before.is_open()) {
+            before.handle_ime(ImeInput::DeleteText);
+            before.update_active();
+        }
+        self.update_active();
+    }
+
+    /// Moves the keyboard to this window if the application lets it have that on a press.
+    pub(super) fn focus_on_press(&self) {
+        let takes_keyboard = {
+            let state = self.state.borrow();
+            state
+                .popup
+                .as_ref()
+                .is_none_or(|popup| popup.takes_keyboard)
+        };
+        if takes_keyboard
+            && !self.is_blocked()
+            && let Some(before) = self.take_keyboard()
+        {
+            self.tell_keyboard_moved(Some(&before));
+        }
+    }
+
+    /// Moves the keyboard to this window from inside of the application, which hears of it later.
+    pub(super) fn focus(&self) {
+        if let Some(popup) = &mut self.state.borrow_mut().popup {
+            popup.takes_keyboard = true;
+        }
+        if let Some(before) = self.take_keyboard() {
+            let this = self.clone();
+            let executor = self.state.borrow().executor.clone();
+            executor
+                .spawn(async move { this.tell_keyboard_moved(Some(&before)) })
+                .detach();
+        }
+    }
+
+    pub(super) fn focus_if_grabbing(&self) {
+        let grabs = self.state.borrow().popup.as_ref().is_some_and(Popup::grabs);
+        if grabs {
+            self.focus();
+        }
+    }
+
+    /// Gives the keyboard back to the nearest window below a popup that is about to close.
+    fn return_keyboard(&self) {
+        let toplevel = self.toplevel();
+        if toplevel.is(self) || !toplevel.keyboard_window().is(self) {
+            return;
+        }
+        let mut next = self.popup_parent();
+        while let Some(window) = &next {
+            let takes_keyboard = {
+                let state = window.state.borrow();
+                state
+                    .popup
+                    .as_ref()
+                    .is_none_or(|popup| popup.takes_keyboard)
+            };
+            if takes_keyboard && window.is_open() {
+                break;
+            }
+            next = window.popup_parent();
+        }
+        let Some(next) = next else { return };
+        next.take_keyboard();
+        let executor = self.state.borrow().executor.clone();
+        executor
+            .spawn(async move { next.tell_keyboard_moved(None) })
+            .detach();
+    }
+
+    /// Tells this window whether it is the active one, if that has changed.
+    pub(super) fn update_active(&self) {
+        let toplevel = self.toplevel();
+        let client = self.state.borrow().client.get_client();
+        let is_focused = client.is_some_and(|client| client.has_x_focus(toplevel.x_window));
+        let is_active = is_focused && toplevel.keyboard_window().is(self);
+        let was_active = std::mem::replace(&mut self.state.borrow_mut().active, is_active);
+        if was_active != is_active && self.is_open() {
+            self.set_active(is_active);
+        }
+    }
+
+    /// Closes the popups that have a grab, as the user went to another application.
+    pub(super) fn dismiss_grabs(&self) {
+        for popup in self.popups() {
+            let grabs = popup
+                .state
+                .borrow()
+                .popup
+                .as_ref()
+                .is_some_and(Popup::grabs);
+            if grabs {
+                popup.close();
+            }
+        }
+    }
+
+    fn popups(&self) -> Vec<X11WindowStatePtr> {
+        let state = self.state.borrow();
+        let Some(client) = state.client.get_client() else {
+            return Vec::new();
+        };
+        let children = state.children.keys().copied().collect::<Vec<_>>();
+        drop(state);
+        children
+            .into_iter()
+            .filter_map(|child| client.get_window(child))
+            .filter(|child| child.state.borrow().popup.is_some())
+            .collect()
+    }
+
+    /// Moves this window's popups along with it. Theirs follow once the server has moved them.
+    fn move_popups(&self) {
+        let origin = self.state.borrow().bounds.origin;
+        for window in self.popups() {
+            let mut state = window.state.borrow_mut();
+            let scale_factor = state.scale_factor;
+            if let Some(popup) = &mut state.popup {
+                let place = popup.follow(origin, scale_factor);
+                check_reply(
+                    || "X11 ConfigureWindow failed to move a popup with its parent.",
+                    self.xcb.configure_window(
+                        window.x_window,
+                        &xproto::ConfigureWindowAux::new().x(place.x.0).y(place.y.0),
+                    ),
+                )
+                .log_err();
+            }
+        }
+        xcb_flush(&self.xcb);
+    }
+
+    /// Places a popup again with a new size. Returns whether this window is one.
+    fn resize_popup(&self, size: Size<Pixels>) -> bool {
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let (Some(popup), Some(parent)) = (&mut state.popup, &state.parent) else {
+            return false;
+        };
+        if let Some(bounds) = popup.place(parent, size).log_err() {
+            let bounds = bounds.to_device_pixels(state.scale_factor);
+            check_reply(
+                || "X11 ConfigureWindow failed to resize a popup.",
+                self.xcb.configure_window(
+                    self.x_window,
+                    &xproto::ConfigureWindowAux::new()
+                        .x(bounds.origin.x.0)
+                        .y(bounds.origin.y.0)
+                        .width(bounds.size.width.0.max(1) as u32)
+                        .height(bounds.size.height.0.max(1) as u32),
+                ),
+            )
+            .log_err();
+            xcb_flush(&self.xcb);
+        }
+        true
     }
 
     pub(crate) fn close(&self) {
         let state = self.state.borrow();
         let client = state.client.clone();
-        let children = state.children.clone();
+        let children = state.children.keys().copied().collect::<Vec<_>>();
         drop(state);
 
         if let Some(client) = client.get_client() {
@@ -1273,6 +1549,8 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
+        // The input method knows only the window with the X focus.
+        let offset = self.position_in_toplevel();
         let mut state = self.state.borrow_mut();
         let scale_factor = state.scale_factor;
         let mut bounds: Option<Bounds<Pixels>> = None;
@@ -1284,7 +1562,7 @@ impl X11WindowStatePtr {
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);
         };
-        bounds.map(|b| b.scale(scale_factor))
+        bounds.map(|b| (b + offset).scale(scale_factor))
     }
 
     pub(crate) fn set_bounds(&self, bounds: Bounds<i32>, is_synthetic: bool) -> anyhow::Result<()> {
@@ -1320,6 +1598,12 @@ impl X11WindowStatePtr {
                 }
             }
             state.bounds.size = bounds.size;
+            let (origin, scale_factor) = (state.bounds.origin, state.scale_factor);
+            let state_ref = &mut *state;
+            if let (Some(popup), Some(parent)) = (&mut state_ref.popup, &state_ref.parent) {
+                let parent_origin = parent.state.borrow().bounds.origin;
+                popup.moved(origin, parent_origin, scale_factor);
+            }
 
             let did_move = state.bounds.origin != previous_origin;
 
@@ -1341,6 +1625,10 @@ impl X11WindowStatePtr {
             }
             result
         };
+
+        if did_move {
+            self.move_popups();
+        }
 
         if is_resize {
             let callback = self.callbacks.borrow_mut().resize.take();
@@ -1489,6 +1777,9 @@ impl PlatformWindow for X11Window {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
+        if self.0.resize_popup(size) {
+            return;
+        }
         let state = self.0.state.borrow();
         let size = size.to_device_pixels(state.scale_factor);
         let width = size.width.0 as u32;
@@ -1513,6 +1804,10 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
+        // A popup's place is that of its anchor.
+        if self.0.resize_popup(bounds.size) {
+            return;
+        }
         let (x, y, width, height, use_ewmh, x_root_window, moveresize_atom) = {
             let state = self.0.state.borrow();
             if state.wm_state.fullscreen || state.wm_state.is_maximized() {
@@ -1647,10 +1942,19 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
+        self.0.focus();
+        // Window managers don't activate popups.
+        let toplevel = self.0.toplevel();
+        let client = self.0.state.borrow().client.get_client();
+        if !toplevel.is(&self.0)
+            && client.is_some_and(|client| client.has_x_focus(toplevel.x_window))
+        {
+            return;
+        }
         let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
-            self.0.x_window,
+            toplevel.x_window,
             self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
             data,
         );
@@ -1675,7 +1979,12 @@ impl PlatformWindow for X11Window {
     }
 
     fn is_active(&self) -> bool {
-        self.0.state.borrow().wm_state.active
+        let state = self.0.state.borrow();
+        if state.popup.is_some() {
+            state.active
+        } else {
+            state.wm_state.active && state.keyboard_popup.is_none()
+        }
     }
 
     fn visibility(&self) -> WindowVisibility {
@@ -2154,10 +2463,12 @@ impl PlatformWindow for X11Window {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
-        let state = self.0.state.borrow();
-        let client = state.client.clone();
-        drop(state);
-        client.update_ime_position(bounds);
+        // The input method knows only the window with the X focus.
+        if !self.0.toplevel().keyboard_window().is(&self.0) {
+            return;
+        }
+        let client = self.0.state.borrow().client.clone();
+        client.update_ime_position(bounds + self.0.position_in_toplevel());
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

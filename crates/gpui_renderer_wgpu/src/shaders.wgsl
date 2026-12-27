@@ -85,6 +85,7 @@ struct GlobalParams {
     quad_count: u32,
     premultiplied_alpha: u32,
     pad: u32,
+    corner_clip: vec4<f32>,
 }
 
 struct GammaParams {
@@ -1008,6 +1009,34 @@ fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 @fragment
 fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
     return input.color;
+}
+
+// --- corner clip --- //
+
+// Cuts off the target's corners once everything is drawn: the pipeline's blend state multiplies what is there by the output's
+// alpha. There is an instance for each corner.
+
+struct CornerClipVarying {
+    @builtin(position) position: vec4<f32>,
+}
+
+@vertex
+fn vs_corner_clip(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) corner_id: u32) -> CornerClipVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let corner = vec2<f32>(f32(corner_id & 1u), 0.5 * f32(corner_id & 2u));
+    let radius = pick_corner_radius(corner - 0.5, vec4_to_corners(globals.corner_clip));
+    let size = min(vec2<f32>(ceil(radius)), globals.viewport_size);
+
+    var out = CornerClipVarying();
+    out.position = to_device_position_impl(corner * (globals.viewport_size - size) + unit_vertex * size);
+    return out;
+}
+
+@fragment
+fn fs_corner_clip(input: CornerClipVarying) -> @location(0) vec4<f32> {
+    let target_bounds = Bounds(vec2<f32>(0.0), globals.viewport_size);
+    let distance = quad_sdf(input.position.xy, target_bounds, vec4_to_corners(globals.corner_clip));
+    return vec4<f32>(saturate(0.5 - distance));
 }
 
 // --- shadows --- //

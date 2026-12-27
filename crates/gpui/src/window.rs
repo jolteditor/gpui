@@ -3403,6 +3403,16 @@ impl Window {
         self.client_inset
     }
 
+    /// Clips the window to a rectangle with its size and these corner radii, whatever is drawn
+    /// there.
+    ///
+    /// This is for a window on Linux that draws its own decorations and fills its whole surface.
+    /// One that draws its shadow within a client inset has to round its content by itself. It has
+    /// no effect on other platforms.
+    pub fn set_corner_clip(&mut self, radii: Corners<Pixels>) {
+        self.platform_window.set_corner_clip(radii);
+    }
+
     /// Returns whether the application or the window system draws the decorations.
     pub fn window_decorations(&self) -> Decorations {
         self.platform_window.window_decorations()

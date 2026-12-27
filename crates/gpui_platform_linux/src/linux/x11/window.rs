@@ -3,12 +3,12 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{ImeInput, X11ClientStatePtr};
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    AnyWindowHandle, Bounds, Corners, Decorations, DevicePixels, DisplayId, ForegroundExecutor,
+    GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -317,6 +317,7 @@ pub(crate) struct X11WindowState {
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
+    corner_clip: Corners<Pixels>,
     wm_state: WmState,
     /// Last visibility reported by the client's `WindowRef`.
     visibility: WindowVisibility,
@@ -337,6 +338,7 @@ pub(crate) struct X11WindowState {
 impl X11WindowState {
     fn is_transparent(&self) -> bool {
         self.background_appearance != WindowBackgroundAppearance::Opaque
+            || self.corner_clip != Corners::default()
     }
 
     fn update_transparency(&mut self) {
@@ -880,6 +882,7 @@ impl X11WindowState {
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
+                corner_clip: Corners::default(),
                 client_side_decorations_supported,
                 supports_net_moveresize_window,
                 decorations: WindowDecorations::Server,
@@ -1754,6 +1757,15 @@ impl PlatformWindow for X11Window {
         state.update_transparency();
     }
 
+    fn set_corner_clip(&self, radii: Corners<Pixels>) {
+        let mut state = self.0.state.borrow_mut();
+        if radii != state.corner_clip {
+            state.corner_clip = radii;
+            state.update_transparency();
+            state.redraw_requested = true;
+        }
+    }
+
     fn background_appearance(&self) -> WindowBackgroundAppearance {
         self.0.state.borrow().background_appearance
     }
@@ -1898,6 +1910,7 @@ impl PlatformWindow for X11Window {
             return gpui::DrawOutcome::Presented;
         }
 
+        renderer.set_corner_clip(inner.corner_clip.scale(inner.scale_factor));
         renderer.draw(scene);
 
         if renderer.needs_redraw() {

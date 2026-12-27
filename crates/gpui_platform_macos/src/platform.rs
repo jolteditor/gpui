@@ -947,6 +947,9 @@ impl Platform for MacPlatform {
                 if let Some(prompt) = options.prompt {
                     panel.setPrompt(Some(&NSString::from_str(prompt.as_str())));
                 }
+                if let Some(directory) = options.directory {
+                    panel.setDirectoryURL(NSURL::from_directory_path(directory).as_deref());
+                }
 
                 panel.beginWithCompletionHandler(&handler);
             })

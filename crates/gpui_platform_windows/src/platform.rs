@@ -1031,6 +1031,20 @@ impl Platform for WindowsPlatform {
         }
     }
 
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let preferences = self.inner.clipboard_image_preferences.borrow().clone();
+        // The program that owns the clipboard may only now make its data, or fetch
+        // it from another computer.
+        self.foreground_executor
+            .background_executor()
+            .spawn_blocking(move || match kind {
+                ClipboardKind::Standard => Ok(read_from_clipboard(preferences.as_ref())),
+            })
+    }
+
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
         self.inner
             .clipboard_image_preferences

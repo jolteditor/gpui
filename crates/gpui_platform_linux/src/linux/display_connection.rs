@@ -6,11 +6,11 @@ use gpui::{
     WindowAppearance, WindowParams, WindowingModes,
 };
 
-use super::LinuxKeyboardLayout;
 #[cfg(feature = "wayland")]
 use super::WaylandConnection;
 #[cfg(feature = "x11")]
 use super::X11Connection;
+use super::{LinuxKeyboardLayout, platform::ClipboardRead};
 
 /// Returns the display server `environment` selects among the windowed modes in `modes`:
 /// Wayland, then X11.
@@ -185,8 +185,8 @@ impl DisplayConnection {
         &self,
         kind: ClipboardKind,
         preferences: &ClipboardImagePreferences,
-    ) -> Option<ClipboardItem> {
-        dispatch!(self, connection => connection.read_clipboard(kind, preferences), headless => None)
+    ) -> ClipboardRead {
+        dispatch!(self, connection => connection.read_clipboard(kind, preferences), headless => ClipboardRead::Ready(None))
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

@@ -29,10 +29,10 @@ use crate::linux::{
 };
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
-    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
-    WindowingModes, WindowingRequest,
+    ClipboardReadError, CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PlatformWindow, PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout,
+    WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -321,7 +321,25 @@ fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
     ))
 }
 
+/// What reading a clipboard starts with.
+pub(crate) enum ClipboardRead {
+    /// What it holds, known without asking anyone.
+    Ready(Option<ClipboardItem>),
+    /// Asks the program that filled it, and waits for the answer: seconds, if that program is busy.
+    #[cfg_attr(
+        not(any(feature = "wayland", feature = "x11")),
+        allow(dead_code, reason = "headless mode has no other programs")
+    )]
+    Ask(Box<dyn FnOnce() -> Option<ClipboardItem> + Send>),
+}
+
 impl LinuxPlatform {
+    fn start_clipboard_read(&self, kind: ClipboardKind) -> ClipboardRead {
+        self.connection
+            .borrow()
+            .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
+    }
+
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
         let startup = StartupEnvironment {
@@ -1143,9 +1161,23 @@ impl Platform for LinuxPlatform {
     }
 
     fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
-        self.connection
-            .borrow()
-            .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
+        match self.start_clipboard_read(kind) {
+            ClipboardRead::Ready(item) => item,
+            ClipboardRead::Ask(ask) => ask(),
+        }
+    }
+
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        match self.start_clipboard_read(kind) {
+            ClipboardRead::Ready(item) => Task::ready(Ok(item)),
+            ClipboardRead::Ask(ask) => self
+                .foreground_executor()
+                .background_executor()
+                .spawn_blocking(move || Ok(ask())),
+        }
     }
 
     fn add_recent_document(&self, _path: &Path) {}

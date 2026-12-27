@@ -2,15 +2,19 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    sync::Arc,
 };
 
 use calloop::{LoopHandle, PostAction};
 use filedescriptor::Pipe;
+use parking_lot::Mutex;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use crate::linux::platform::{
+    ClipboardRead, PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout,
+};
+use gpui::{ClipboardImagePreferences, ClipboardItem, ClipboardKind, Image, ImageFormat};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -22,6 +26,10 @@ pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
+/// What was read from an offer. Each offer has one of its own, so that a read that ends after
+/// the offer is gone isn't taken for what the next one holds.
+type CachedRead = Arc<Mutex<Option<ClipboardItem>>>;
+
 pub(crate) struct Clipboard {
     connection: Connection,
     loop_handle: LoopHandle<'static, ()>,
@@ -32,9 +40,9 @@ pub(crate) struct Clipboard {
     primary_contents: Option<ClipboardItem>,
 
     // External clipboard
-    cached_read: Option<ClipboardItem>,
+    cached_read: CachedRead,
     current_offer: Option<DataOffer<WlDataOffer>>,
-    cached_primary_read: Option<ClipboardItem>,
+    cached_primary_read: CachedRead,
     current_primary_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
 }
 
@@ -152,9 +160,9 @@ impl Clipboard {
             contents: None,
             primary_contents: None,
 
-            cached_read: None,
+            cached_read: CachedRead::default(),
             current_offer: None,
-            cached_primary_read: None,
+            cached_primary_read: CachedRead::default(),
             current_primary_offer: None,
         }
     }
@@ -168,7 +176,7 @@ impl Clipboard {
     }
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
-        self.cached_read = None;
+        self.cached_read = CachedRead::default();
         self.current_offer = data_offer;
     }
 
@@ -176,7 +184,7 @@ impl Clipboard {
         &mut self,
         data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
     ) {
-        self.cached_primary_read = None;
+        self.cached_primary_read = CachedRead::default();
         self.current_primary_offer = data_offer;
     }
 
@@ -222,50 +230,59 @@ impl Clipboard {
     }
 
     pub(super) fn invalidate_reads(&mut self) {
-        self.cached_read = None;
-        self.cached_primary_read = None;
+        self.cached_read = CachedRead::default();
+        self.cached_primary_read = CachedRead::default();
     }
 
     pub(super) fn read(
-        &mut self,
+        &self,
+        kind: ClipboardKind,
         preferences: &ClipboardImagePreferences,
-    ) -> Option<ClipboardItem> {
-        let offer = self.current_offer.as_ref()?;
-        if let Some(cached) = self.cached_read.clone() {
-            return Some(cached);
+    ) -> ClipboardRead {
+        match kind {
+            ClipboardKind::Standard => self.read_offer(
+                self.current_offer.as_ref(),
+                &self.cached_read,
+                &self.contents,
+                preferences,
+            ),
+            ClipboardKind::Primary => self.read_offer(
+                self.current_primary_offer.as_ref(),
+                &self.cached_primary_read,
+                &self.primary_contents,
+                preferences,
+            ),
         }
-
-        if offer.has_mime_type(&self.self_mime) {
-            return self.contents.clone();
-        }
-
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
-
-        self.cached_read = Some(item.clone());
-        Some(item)
     }
 
-    pub(super) fn read_primary(
-        &mut self,
+    fn read_offer<T: ReceiveData + Clone + Send + 'static>(
+        &self,
+        offer: Option<&DataOffer<T>>,
+        cached_read: &CachedRead,
+        own_contents: &Option<ClipboardItem>,
         preferences: &ClipboardImagePreferences,
-    ) -> Option<ClipboardItem> {
-        let offer = self.current_primary_offer.as_ref()?;
-        if let Some(cached) = self.cached_primary_read.clone() {
-            return Some(cached);
+    ) -> ClipboardRead {
+        let Some(offer) = offer else {
+            return ClipboardRead::Ready(None);
+        };
+        if let Some(cached) = cached_read.lock().clone() {
+            return ClipboardRead::Ready(Some(cached));
         }
-
         if offer.has_mime_type(&self.self_mime) {
-            return self.primary_contents.clone();
+            return ClipboardRead::Ready(own_contents.clone());
         }
 
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
-
-        self.cached_primary_read = Some(item.clone());
-        Some(item)
+        let offer = offer.clone();
+        let cached_read = cached_read.clone();
+        let connection = self.connection.clone();
+        let preferences = preferences.clone();
+        ClipboardRead::Ask(Box::new(move || {
+            let item = offer
+                .read_text(&connection)
+                .or_else(|| offer.read_image(&connection, &preferences))?;
+            *cached_read.lock() = Some(item.clone());
+            Some(item)
+        }))
     }
 
     pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
@@ -301,6 +318,7 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use calloop::EventLoop;
     use std::os::unix::net::UnixStream;
 
     #[test]
@@ -337,5 +355,53 @@ mod tests {
             offer.read_image(&connection, &preferences),
             Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into())
         );
+    }
+
+    #[test]
+    fn an_offer_is_read_without_waiting_for_its_program() {
+        /// A program that leaves its answers to the test.
+        #[derive(Clone, Default)]
+        struct Source(Arc<Mutex<Vec<(String, OwnedFd)>>>);
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                let fd = fd.try_clone_to_owned().unwrap();
+                self.0.lock().push((mime_type, fd));
+            }
+        }
+
+        let event_loop = EventLoop::try_new().unwrap();
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let clipboard = Clipboard::new(connection, event_loop.handle());
+        let source = Source::default();
+        let mut offer = DataOffer::new(source.clone());
+        offer.add_mime_type("UTF8_STRING".into());
+        let cached = CachedRead::default();
+        let read = || {
+            let preferences = ClipboardImagePreferences::default();
+            clipboard.read_offer(Some(&offer), &cached, &None, &preferences)
+        };
+
+        let ClipboardRead::Ask(ask) = read() else {
+            panic!("only the program knows the text");
+        };
+        assert!(source.0.lock().is_empty());
+        let reading = std::thread::spawn(ask);
+        let (mime_type, fd) = loop {
+            if let Some(request) = source.0.lock().pop() {
+                break request;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(mime_type, "UTF8_STRING");
+        File::from(fd).write_all(b"one\r\ntwo").unwrap();
+        let text = Some(ClipboardItem::new_string("one\ntwo".into()));
+        assert_eq!(reading.join().unwrap(), text);
+
+        let ClipboardRead::Ready(item) = read() else {
+            panic!("the text was read before");
+        };
+        assert_eq!(item, text);
     }
 }

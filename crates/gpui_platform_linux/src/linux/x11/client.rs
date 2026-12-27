@@ -54,7 +54,7 @@ use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
-    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
+    platform::{ClipboardRead, DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
@@ -1862,21 +1862,18 @@ impl X11Client {
         &self,
         kind: ClipboardKind,
         preferences: &gpui::ClipboardImagePreferences,
-    ) -> Option<gpui::ClipboardItem> {
-        let state = self.0.borrow_mut();
+    ) -> ClipboardRead {
+        let state = self.0.borrow();
         match kind {
             // if the last copy was from this app, return our cached item
             // which has metadata attached.
             ClipboardKind::Standard if state.clipboard.is_owner(kind) => {
-                return state.clipboard_item.clone();
+                ClipboardRead::Ready(state.clipboard_item.clone())
             }
-            ClipboardKind::Standard | ClipboardKind::Primary => {}
+            ClipboardKind::Standard | ClipboardKind::Primary => {
+                state.clipboard.read(kind, preferences)
+            }
         }
-        state
-            .clipboard
-            .get_any(kind, preferences)
-            .with_context(|| format!("X11: Failed to read from clipboard ({kind:?})"))
-            .log_with_level(log::Level::Debug)
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {

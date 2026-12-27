@@ -103,6 +103,17 @@ fn min_size_hint(min_size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
     (min_size.width.0, min_size.height.0)
 }
 
+/// The hints of a window that isn't resizable. The window manager takes the same
+/// minimum and maximum as the sign of such a window: it offers no resizing, and a
+/// tiling one leaves the window floating.
+fn fixed_size_hints(size: Size<DevicePixels>) -> WmSizeHints {
+    let size = (size.width.0.max(1), size.height.0.max(1));
+    let mut hints = WmSizeHints::new();
+    hints.min_size = Some(size);
+    hints.max_size = Some(size);
+    hints
+}
+
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
     match edge {
         ResizeEdge::TopLeft => 0,
@@ -336,6 +347,7 @@ pub(crate) struct X11WindowState {
     client_side_decorations_supported: bool,
     supports_net_moveresize_window: bool,
     decorations: WindowDecorations,
+    is_resizable: bool,
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
     last_insets: [u32; 4],
@@ -851,6 +863,9 @@ impl X11WindowState {
                 size_hints.min_size = Some(min_size_hint(size, scale_factor));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+            if !params.is_resizable {
+                size_hints = fixed_size_hints(bounds.size);
+            }
             check_reply(
                 || {
                     format!(
@@ -920,6 +935,7 @@ impl X11WindowState {
                 client_side_decorations_supported,
                 supports_net_moveresize_window,
                 decorations: WindowDecorations::Server,
+                is_resizable: params.is_resizable,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
                 accesskit_adapter: None,
@@ -1123,6 +1139,14 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    fn fix_size(&self, size: Size<DevicePixels>) {
+        check_reply(
+            || "X11 change of WM_NORMAL_HINTS failed.",
+            fixed_size_hints(size).set_normal_hints(&self.xcb, self.x_window),
+        )
+        .log_err();
+    }
+
     pub(crate) fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
@@ -1802,6 +1826,9 @@ impl PlatformWindow for X11Window {
         }
         let state = self.0.state.borrow();
         let size = size.to_device_pixels(state.scale_factor);
+        if !state.is_resizable {
+            self.0.fix_size(size);
+        }
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
 
@@ -1834,6 +1861,9 @@ impl PlatformWindow for X11Window {
                 return;
             }
             let bounds = bounds.to_device_pixels(state.scale_factor);
+            if !state.is_resizable {
+                self.0.fix_size(bounds.size);
+            }
             (
                 bounds.origin.x.0,
                 bounds.origin.y.0,
@@ -2598,6 +2628,13 @@ mod tests {
         assert_eq!(min_size_hint(min_size, 1.), (400, 300));
         assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
         assert_eq!(min_size_hint(min_size, 2.), (800, 600));
+    }
+
+    #[test]
+    fn a_fixed_size_is_the_least_and_the_largest() {
+        let hints = fixed_size_hints(size(DevicePixels(600), DevicePixels(0)));
+        assert_eq!(hints.min_size, Some((600, 1)));
+        assert_eq!(hints.max_size, hints.min_size);
     }
 
     #[test]

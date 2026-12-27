@@ -939,6 +939,10 @@ impl X11WindowState {
     fn content_size(&self) -> Size<Pixels> {
         self.bounds.size
     }
+
+    pub(super) fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
 }
 
 pub(crate) struct X11Window(pub(super) X11WindowStatePtr);
@@ -1425,8 +1429,10 @@ impl X11WindowStatePtr {
         for window in self.popups() {
             let mut state = window.state.borrow_mut();
             let scale_factor = state.scale_factor;
-            if let Some(popup) = &mut state.popup {
-                let place = popup.follow(origin, scale_factor);
+            let current = state.bounds.origin;
+            if let Some(popup) = &mut state.popup
+                && let Some(place) = popup.follow(origin, current, scale_factor)
+            {
                 check_reply(
                     || "X11 ConfigureWindow failed to move a popup with its parent.",
                     self.xcb.configure_window(
@@ -1447,8 +1453,8 @@ impl X11WindowStatePtr {
         let (Some(popup), Some(parent)) = (&mut state.popup, &state.parent) else {
             return false;
         };
-        if let Some(bounds) = popup.place(parent, size).log_err() {
-            let bounds = bounds.to_device_pixels(state.scale_factor);
+        let placed = popup.resize(parent, size, state.bounds, state.scale_factor);
+        if let Some(bounds) = placed.log_err().flatten() {
             check_reply(
                 || "X11 ConfigureWindow failed to resize a popup.",
                 self.xcb.configure_window(
@@ -1944,17 +1950,13 @@ impl PlatformWindow for X11Window {
     fn activate(&self) {
         self.0.focus();
         // Window managers don't activate popups.
-        let toplevel = self.0.toplevel();
-        let client = self.0.state.borrow().client.get_client();
-        if !toplevel.is(&self.0)
-            && client.is_some_and(|client| client.has_x_focus(toplevel.x_window))
-        {
+        if self.0.state.borrow().popup.is_some() {
             return;
         }
         let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
-            toplevel.x_window,
+            self.0.x_window,
             self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
             data,
         );

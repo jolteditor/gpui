@@ -2302,6 +2302,8 @@ dependencies = [
  "gpui_renderer_wgpu",
  "inventory",
  "libtest-mimic",
+ "raw-window-handle",
+ "x11rb",
 ]
 
 [[package]]

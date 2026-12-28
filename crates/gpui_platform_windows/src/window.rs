@@ -36,7 +36,7 @@ use windows::{
     core::*,
 };
 
-use crate::clipboard::{DropFiles, with_file_names};
+use crate::clipboard::{DropFiles, dragged_string, text_global, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
@@ -206,7 +206,7 @@ struct WindowsWindowState {
     mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
-    pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    pending_external_drag: RefCell<Option<(CLIPBOARD_FORMAT, Owned<HGLOBAL>)>>,
 }
 
 pub(crate) enum Activation {
@@ -1681,17 +1681,24 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
-        // Encode the paths now so a payload with nothing draggable declines the drag
+        // Encode the payload now so one with nothing draggable declines the drag
         // instead of handing GPUI's drag to an OS drag that never starts.
-        let global = match drop_files_global(paths) {
-            Ok(global) => global,
+        let data = match payload {
+            ExternalDragPayload::Files(paths) => {
+                drop_files_global(paths).map(|global| (CF_HDROP, global))
+            }
+            ExternalDragPayload::Text(drag) => {
+                drag_text_global(&drag.text).map(|global| (CF_UNICODETEXT, global))
+            }
+        };
+        let data = match data {
+            Ok(data) => data,
             Err(error) => {
                 log::warn!("start_external_drag declined: {error:#}");
                 return false;
             }
         };
-        self.state.pending_external_drag.replace(Some(global));
+        self.state.pending_external_drag.replace(Some(data));
         // SAFETY: `self.hwnd` is this window's handle, and the message carries no pointers.
         let posted = unsafe {
             PostMessageW(
@@ -1812,6 +1819,65 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
+/// What another application drags.
+enum DraggedContent {
+    Files(ExternalPaths),
+    Text(ExternalText),
+}
+
+impl DraggedContent {
+    /// The files, or else the text; none where it is neither.
+    fn read(object: &IDataObject) -> Option<Self> {
+        let files = with_dragged_global(object, CF_HDROP, |global| {
+            let mut paths = SmallVec::<[PathBuf; 2]>::new();
+            with_file_names(HDROP(global.0), |file_name| {
+                if let Some(path) = PathBuf::from_str(&file_name).log_err() {
+                    paths.push(path);
+                }
+            });
+            Some(Self::Files(ExternalPaths(paths)))
+        });
+        files.or_else(|| {
+            with_dragged_global(object, CF_UNICODETEXT, |global| {
+                let text = dragged_string(global).filter(|text| !text.is_empty())?;
+                Some(Self::Text(ExternalText(text)))
+            })
+        })
+    }
+}
+
+/// Calls `read` with the data that `object` has in `format`, if it has any.
+fn with_dragged_global<R>(
+    object: &IDataObject,
+    format: CLIPBOARD_FORMAT,
+    read: impl FnOnce(HGLOBAL) -> Option<R>,
+) -> Option<R> {
+    let format = FORMATETC {
+        cfFormat: format.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as _,
+    };
+    // SAFETY: `format` outlives the calls. `GetData` fills in a medium that is this function's to
+    // release, and as `tymed` asks for nothing else, `hGlobal` is the field of the union it sets.
+    // The handle stays valid until the medium is released, after `read`.
+    unsafe {
+        if object.QueryGetData(&format) != S_OK {
+            return None;
+        }
+        let mut medium = object.GetData(&format).log_err()?;
+        let global = medium.u.hGlobal;
+        let data = if global.is_invalid() {
+            None
+        } else {
+            read(global)
+        };
+        ReleaseStgMedium(&mut medium);
+        data
+    }
+}
+
 #[implement(IDropTarget)]
 struct WindowsDragDropHandler(Rc<WindowsWindowInner>);
 
@@ -1835,46 +1901,24 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         unsafe {
             let idata_obj = pdataobj.ok()?;
-            let config = FORMATETC {
-                cfFormat: CF_HDROP.0,
-                ptd: std::ptr::null_mut() as _,
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as _,
-            };
             let cursor_position = POINT { x: pt.x, y: pt.y };
-            if idata_obj.QueryGetData(&config as _) == S_OK {
+            *pdweffect = DROPEFFECT_NONE;
+            if let Some(content) = DraggedContent::read(idata_obj) {
                 *pdweffect = DROPEFFECT_COPY;
-                let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
-                    return Ok(());
-                };
-                if idata.u.hGlobal.is_invalid() {
-                    return Ok(());
-                }
-                let hdrop = HDROP(idata.u.hGlobal.0);
-                let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(hdrop, |file_name| {
-                    if let Some(path) = PathBuf::from_str(&file_name).log_err() {
-                        paths.push(path);
-                    }
-                });
-                ReleaseStgMedium(&mut idata);
                 let mut cursor_position = cursor_position;
                 ScreenToClient(self.0.hwnd, &mut cursor_position)
                     .ok()
                     .log_err();
                 let scale_factor = self.0.state.scale_factor.get();
-                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                    position: logical_point(
-                        cursor_position.x as f32,
-                        cursor_position.y as f32,
-                        scale_factor,
-                    ),
-                    paths: ExternalPaths(paths),
-                });
-                self.handle_drag_drop(input);
-            } else {
-                *pdweffect = DROPEFFECT_NONE;
+                let position = logical_point(
+                    cursor_position.x as f32,
+                    cursor_position.y as f32,
+                    scale_factor,
+                );
+                self.handle_drag_drop(PlatformInput::FileDrop(match content {
+                    DraggedContent::Files(paths) => FileDropEvent::Entered { position, paths },
+                    DraggedContent::Text(text) => FileDropEvent::TextEntered { position, text },
+                }));
             }
             self.0
                 .resources
@@ -1960,17 +2004,22 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 }
 
-/// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
-fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
+/// Runs the OS drag loop for `global`, the data in `format` built by [`drop_files_global`] or
+/// [`drag_text_global`].
+fn run_external_drag(
+    hwnd: HWND,
+    format: CLIPBOARD_FORMAT,
+    global: Owned<HGLOBAL>,
+) -> Result<DROPEFFECT> {
     // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
-    // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
+    // a valid moveable global holding data in that format, and both outlive the `SetData` call.
     // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
     // forgotten rather than freed; on failure `?` returns and `global` frees it. The data
     // object keeps the data alive for as long as drop targets can query it.
     unsafe {
         let data_object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
         let format = FORMATETC {
-            cfFormat: CF_HDROP.0,
+            cfFormat: format.0,
             ptd: std::ptr::null_mut(),
             dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
@@ -2002,6 +2051,12 @@ fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
         }
     }
     files.into_global()
+}
+
+fn drag_text_global(text: &str) -> Result<Owned<HGLOBAL>> {
+    anyhow::ensure!(!text.is_empty(), "no text");
+    // The data is null-terminated.
+    text_global(&text.replace('\0', " ").replace("\r\n", "\n"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2671,7 +2726,8 @@ mod tests {
     mod popup;
 
     use super::{
-        CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
+        CaptionButton, ClickState, WindowBorderOffset, drag_text_global, dragged_string,
+        drop_files_global, system_backdrop,
     };
     use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
@@ -5106,6 +5162,15 @@ mod tests {
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
         assert!(drop_files_global(&FileDragPaths::default()).is_err());
+    }
+
+    #[test]
+    fn test_drag_text_global_round_trips_text() {
+        for text in ["naïve 🦀\ntext", "naïve 🦀\r\ntext"] {
+            let global = drag_text_global(text).unwrap();
+            assert_eq!(dragged_string(*global).unwrap(), "naïve 🦀\ntext");
+        }
+        assert!(drag_text_global("").is_err());
     }
 
     #[test]

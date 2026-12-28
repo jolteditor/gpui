@@ -217,12 +217,12 @@ pub use inspector::{Inspector, InspectorElementPath, InspectorRenderer, inspecto
 pub use interactive::ScrollWheelEvent;
 pub use interactive::{
     BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
-    KeyboardButton, KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
+    ExternalText, FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent,
+    KeyUpEvent, KeyboardButton, KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent,
+    MouseButton, MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, NavigationDirection, PinchEvent, PlatformInput,
-    PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TouchClickEvent, TouchDragEvent,
-    TouchEvent, TouchId, TouchPhase,
+    PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TextDrag, TextDragImage,
+    TouchClickEvent, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
 };
 pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,

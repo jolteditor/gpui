@@ -26,6 +26,7 @@ impl TestWindowState {
             PlatformInput::Pinch(event) => (event.position, event.modifiers),
             PlatformInput::FileDrop(
                 FileDropEvent::Entered { position, paths: _ }
+                | FileDropEvent::TextEntered { position, text: _ }
                 | FileDropEvent::Pending { position }
                 | FileDropEvent::Submit { position },
             ) => (*position, self.modifiers),
@@ -336,6 +337,10 @@ impl TestWindow {
 
     pub(crate) fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
         self.0.lock().external_drag_files.clone()
+    }
+
+    pub(crate) fn external_drag_texts(&self) -> Vec<String> {
+        self.0.lock().external_drag_texts.clone()
     }
 
     pub(crate) fn set_start_external_drag_result(&self, result: bool) {

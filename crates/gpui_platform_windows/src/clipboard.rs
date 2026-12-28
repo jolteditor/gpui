@@ -342,27 +342,41 @@ fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
 }
 
 fn get_clipboard_string(format: u32) -> Option<String> {
-    let locked = get_clipboard_data(format)?;
-    let bytes = locked.as_bytes();
-    let words_len = bytes.len() / std::mem::size_of::<u16>();
-    if words_len == 0 {
-        return Some(String::new());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, words_len) };
-    let actual_len = slice.iter().position(|&c| c == 0).unwrap_or(words_len);
-    Some(String::from_utf16_lossy(&slice[..actual_len]))
+    Some(string_from_global(&get_clipboard_data(format)?))
 }
 
-fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {
-    // CF_UNICODETEXT is null-terminated, so replace embedded NUL characters with spaces.
-    let text = item.text.replace('\0', " ").replace("\r\n", "\n");
+/// The text of `global`, which holds `CF_UNICODETEXT` data of a drag, with LF line endings.
+pub(crate) fn dragged_string(global: HGLOBAL) -> Option<String> {
+    Some(string_from_global(&LockedGlobal::lock(global)?).replace("\r\n", "\n"))
+}
+
+/// `CF_UNICODETEXT` data for `text`, which has LF line endings.
+pub(crate) fn text_global(text: &str) -> Result<Owned<HGLOBAL>> {
     // Windows applications expect CRLF line endings in CF_UNICODETEXT.
     let wide: Vec<u16> = text
         .replace('\n', "\r\n")
         .encode_utf16()
         .chain(Some(0))
         .collect_vec();
-    formats.push((CF_UNICODETEXT.0 as u32, global_bytes(&wide)?));
+    global_bytes(&wide)
+}
+
+/// UTF-16 text up to its null terminator.
+fn string_from_global(locked: &LockedGlobal) -> String {
+    let bytes = locked.as_bytes();
+    let words_len = bytes.len() / std::mem::size_of::<u16>();
+    if words_len == 0 {
+        return String::new();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, words_len) };
+    let actual_len = slice.iter().position(|&c| c == 0).unwrap_or(words_len);
+    String::from_utf16_lossy(&slice[..actual_len])
+}
+
+fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {
+    // CF_UNICODETEXT is null-terminated, so replace embedded NUL characters with spaces.
+    let text = item.text.replace('\0', " ").replace("\r\n", "\n");
+    formats.push((CF_UNICODETEXT.0 as u32, text_global(&text)?));
 
     if let Some(metadata) = item.metadata.as_ref() {
         let hash_bytes = ClipboardString::text_hash(&text).to_ne_bytes();

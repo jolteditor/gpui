@@ -14,7 +14,7 @@ pub(crate) async fn open_with_options(
         .open_window(options, |_, cx| cx.new(|_| EmptyView))
         .await
         .unwrap();
-    // Wayland's first configure can overwrite an early resize.
+    // Wayland's first configure takes in what is requested before it.
     wait_for_wayland_presentation(handle, cx).await;
     handle
 }

@@ -6497,11 +6497,12 @@ impl Window {
             PlatformInput::MouseMove(_)
             | PlatformInput::MouseDown(_)
             | PlatformInput::MouseUp(_) => InputModality::Mouse,
-            // The platform reports a file dragged in from another application through these
+            // The platform reports files or text dragged in from another application through these
             // events instead of mouse events, so without this a drop after a key press would
             // find nothing hovered.
             PlatformInput::FileDrop(
                 FileDropEvent::Entered { .. }
+                | FileDropEvent::TextEntered { .. }
                 | FileDropEvent::Pending { .. }
                 | FileDropEvent::Submit { .. },
             ) => InputModality::Mouse,
@@ -6567,12 +6568,21 @@ impl Window {
                 self.modifiers = pinch.modifiers;
                 PlatformInput::Pinch(pinch)
             }
-            // Translate dragging and dropping of external files from the operating system
+            // Translate dragging and dropping of external files and text from the operating system
             // to internal drag and drop events.
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
                     self.mouse_position = position;
-                    cx.enter_platform_file_drag(self.handle.window_id(), position, paths);
+                    cx.enter_platform_drag(self.handle.window_id(), position, paths);
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::default(),
+                    })
+                }
+                FileDropEvent::TextEntered { position, text } => {
+                    self.mouse_position = position;
+                    cx.enter_platform_drag(self.handle.window_id(), position, text);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
@@ -6598,7 +6608,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::Exited => {
-                    cx.exit_platform_file_drag(self.handle.window_id());
+                    cx.exit_platform_drag(self.handle.window_id());
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Exited)
                 }
@@ -8904,10 +8914,10 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
         Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
-        ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
-        InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
+        ExternalDragPayload, ExternalPaths, ExternalText, FileDragPaths, FileDropEvent,
+        FocusHandle, InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent,
+        Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+        ParentElement, Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
         StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
         TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
         WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
@@ -11083,6 +11093,55 @@ mod tests {
             "failed to drop files: {update_result:?}"
         );
         assert_eq!(observed_drops.borrow().as_slice(), [dropped_path]);
+    }
+
+    #[gpui::test]
+    fn text_from_other_applications_is_dropped(cx: &mut TestAppContext) {
+        struct TextDropView(Rc<RefCell<Vec<String>>>);
+
+        impl Render for TextDropView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.0.clone();
+                div()
+                    .id("drop-target")
+                    .size_full()
+                    // Files aren't taken for text.
+                    .on_drop(|_: &ExternalPaths, _, _| panic!("no files were dropped"))
+                    .on_drop(move |text: &ExternalText, _, _| {
+                        drops.borrow_mut().push(text.0.clone())
+                    })
+            }
+        }
+
+        let observed_drops = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let observed_drops = observed_drops.clone();
+                move |_, _| TextDropView(observed_drops)
+            })
+            .into();
+        let position = point(px(30.), px(30.));
+
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let entered = |text: &str| FileDropEvent::TextEntered {
+                position,
+                text: ExternalText(text.to_string()),
+            };
+            window.dispatch_event(entered("left again").to_platform_input(), cx);
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+            window.dispatch_event(entered("dropped").to_platform_input(), cx);
+            assert!(cx.has_active_drag());
+            window.dispatch_event(FileDropEvent::Pending { position }.to_platform_input(), cx);
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+        });
+        assert!(
+            update_result.is_ok(),
+            "failed to drop text: {update_result:?}"
+        );
+        assert_eq!(observed_drops.borrow().as_slice(), ["dropped"]);
     }
 
     struct FocusForwarder {

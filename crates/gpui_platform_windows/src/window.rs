@@ -35,7 +35,7 @@ use windows::{
     core::*,
 };
 
-use crate::clipboard::{DropFiles, with_file_names};
+use crate::clipboard::{DropFiles, dragged_string, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
@@ -1742,6 +1742,65 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
+/// What another application drags.
+enum DraggedContent {
+    Files(ExternalPaths),
+    Text(ExternalText),
+}
+
+impl DraggedContent {
+    /// The files, or else the text; none where it is neither.
+    fn read(object: &IDataObject) -> Option<Self> {
+        let files = with_dragged_global(object, CF_HDROP, |global| {
+            let mut paths = SmallVec::<[PathBuf; 2]>::new();
+            with_file_names(HDROP(global.0), |file_name| {
+                if let Some(path) = PathBuf::from_str(&file_name).log_err() {
+                    paths.push(path);
+                }
+            });
+            Some(Self::Files(ExternalPaths(paths)))
+        });
+        files.or_else(|| {
+            with_dragged_global(object, CF_UNICODETEXT, |global| {
+                let text = dragged_string(global).filter(|text| !text.is_empty())?;
+                Some(Self::Text(ExternalText(text)))
+            })
+        })
+    }
+}
+
+/// Calls `read` with the data that `object` has in `format`, if it has any.
+fn with_dragged_global<R>(
+    object: &IDataObject,
+    format: CLIPBOARD_FORMAT,
+    read: impl FnOnce(HGLOBAL) -> Option<R>,
+) -> Option<R> {
+    let format = FORMATETC {
+        cfFormat: format.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as _,
+    };
+    // SAFETY: `format` outlives the calls. `GetData` fills in a medium that is this function's to
+    // release, and as `tymed` asks for nothing else, `hGlobal` is the field of the union it sets.
+    // The handle stays valid until the medium is released, after `read`.
+    unsafe {
+        if object.QueryGetData(&format) != S_OK {
+            return None;
+        }
+        let mut medium = object.GetData(&format).log_err()?;
+        let global = medium.u.hGlobal;
+        let data = if global.is_invalid() {
+            None
+        } else {
+            read(global)
+        };
+        ReleaseStgMedium(&mut medium);
+        data
+    }
+}
+
 #[implement(IDropTarget)]
 struct WindowsDragDropHandler(Rc<WindowsWindowInner>);
 
@@ -1765,46 +1824,24 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         unsafe {
             let idata_obj = pdataobj.ok()?;
-            let config = FORMATETC {
-                cfFormat: CF_HDROP.0,
-                ptd: std::ptr::null_mut() as _,
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as _,
-            };
             let cursor_position = POINT { x: pt.x, y: pt.y };
-            if idata_obj.QueryGetData(&config as _) == S_OK {
+            *pdweffect = DROPEFFECT_NONE;
+            if let Some(content) = DraggedContent::read(idata_obj) {
                 *pdweffect = DROPEFFECT_COPY;
-                let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
-                    return Ok(());
-                };
-                if idata.u.hGlobal.is_invalid() {
-                    return Ok(());
-                }
-                let hdrop = HDROP(idata.u.hGlobal.0);
-                let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(hdrop, |file_name| {
-                    if let Some(path) = PathBuf::from_str(&file_name).log_err() {
-                        paths.push(path);
-                    }
-                });
-                ReleaseStgMedium(&mut idata);
                 let mut cursor_position = cursor_position;
                 ScreenToClient(self.0.hwnd, &mut cursor_position)
                     .ok()
                     .log_err();
                 let scale_factor = self.0.state.scale_factor.get();
-                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                    position: logical_point(
-                        cursor_position.x as f32,
-                        cursor_position.y as f32,
-                        scale_factor,
-                    ),
-                    paths: ExternalPaths(paths),
-                });
-                self.handle_drag_drop(input);
-            } else {
-                *pdweffect = DROPEFFECT_NONE;
+                let position = logical_point(
+                    cursor_position.x as f32,
+                    cursor_position.y as f32,
+                    scale_factor,
+                );
+                self.handle_drag_drop(PlatformInput::FileDrop(match content {
+                    DraggedContent::Files(paths) => FileDropEvent::Entered { position, paths },
+                    DraggedContent::Text(text) => FileDropEvent::TextEntered { position, text },
+                }));
             }
             self.0
                 .resources

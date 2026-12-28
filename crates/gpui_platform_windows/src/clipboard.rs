@@ -341,15 +341,24 @@ fn global_bytes<T: Copy>(data: &[T]) -> Result<Owned<HGLOBAL>> {
 }
 
 fn get_clipboard_string(format: u32) -> Option<String> {
-    let locked = get_clipboard_data(format)?;
+    Some(string_from_global(&get_clipboard_data(format)?))
+}
+
+/// The text of `global`, which holds `CF_UNICODETEXT` data of a drag.
+pub(crate) fn dragged_string(global: HGLOBAL) -> Option<String> {
+    Some(string_from_global(&LockedGlobal::lock(global)?))
+}
+
+/// UTF-16 text up to its null terminator.
+fn string_from_global(locked: &LockedGlobal) -> String {
     let bytes = locked.as_bytes();
     let words_len = bytes.len() / std::mem::size_of::<u16>();
     if words_len == 0 {
-        return Some(String::new());
+        return String::new();
     }
     let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, words_len) };
     let actual_len = slice.iter().position(|&c| c == 0).unwrap_or(words_len);
-    Some(String::from_utf16_lossy(&slice[..actual_len]))
+    String::from_utf16_lossy(&slice[..actual_len])
 }
 
 fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {

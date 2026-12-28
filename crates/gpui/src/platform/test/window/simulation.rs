@@ -26,6 +26,7 @@ impl TestWindowState {
             PlatformInput::Pinch(event) => (event.position, event.modifiers),
             PlatformInput::FileDrop(
                 FileDropEvent::Entered { position, paths: _ }
+                | FileDropEvent::TextEntered { position, text: _ }
                 | FileDropEvent::Pending { position }
                 | FileDropEvent::Submit { position },
             ) => (*position, self.modifiers),

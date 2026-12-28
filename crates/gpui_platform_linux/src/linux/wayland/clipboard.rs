@@ -73,6 +73,13 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.push(mime_type)
     }
 
+    /// The types to ask a drag for: its list of files, and its text.
+    pub(super) fn dragged_mime_types(&self) -> (Option<&'static str>, Option<&'static str>) {
+        let has = |mime_type: &&'static str| self.has_mime_type(mime_type);
+        let files = Some(FILE_LIST_MIME_TYPE).filter(has);
+        (files, ALLOWED_TEXT_MIME_TYPES.into_iter().find(has))
+    }
+
     fn has_mime_type(&self, mime_type: &str) -> bool {
         self.mime_types.iter().any(|t| t == mime_type)
     }

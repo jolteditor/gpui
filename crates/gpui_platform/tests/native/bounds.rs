@@ -1,7 +1,12 @@
+use std::time::Duration;
+
 use crate::{
     desktop::window_options,
     test,
-    transition::{change_bounds, open_managed_window, open_window, open_with_options},
+    transition::{
+        change_bounds, open_managed_window, open_window, open_with_options,
+        wait_for_wayland_presentation,
+    },
 };
 use futures::channel::oneshot;
 use gpui::{
@@ -122,6 +127,41 @@ async fn resize_updates_viewport_with_and_without_a_titlebar(cx: &mut AsyncApp) 
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
     }
+}
+
+#[test]
+async fn a_resize_while_the_window_opens_lasts(cx: &mut AsyncApp) {
+    let requested = size(px(480.), px(320.));
+    let options = WindowOptions {
+        show: true,
+        ..window_options()
+    };
+    let opening = cx.open_window(options, move |window, cx| {
+        window.resize(requested);
+        cx.new(|_| EmptyView)
+    });
+    // Another window keeps the event loop busy, so that a compositor has configured the first one
+    // by the time that the loop goes on.
+    let other = cx.open_window(window_options(), |_, cx| {
+        std::thread::sleep(Duration::from_millis(100));
+        cx.new(|_| EmptyView)
+    });
+    let handle = opening.await.unwrap();
+    other.await.unwrap();
+    wait_for_wayland_presentation(handle, cx).await;
+    // A compositor that missed the request asks for the old size as it activates the window.
+    cx.background_executor()
+        .timer(Duration::from_millis(500))
+        .await;
+    let (actual, scale) = handle
+        .update(cx, |_, window, _| {
+            (window.viewport_size(), window.scale_factor())
+        })
+        .unwrap();
+    assert_eq!(
+        actual.to_device_pixels(scale),
+        requested.to_device_pixels(scale)
+    );
 }
 
 #[test]

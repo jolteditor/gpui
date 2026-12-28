@@ -139,6 +139,8 @@ pub(super) struct WaylandWindowState {
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
+    /// The last size given to `resize`, until its task applies it.
+    requested_size: Option<Size<Pixels>>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
@@ -687,6 +689,7 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: bounds,
             in_progress_configure: None,
+            requested_size: None,
             resize_throttle: false,
             client,
             appearance,
@@ -1150,10 +1153,18 @@ impl WaylandWindowStatePtr {
                         }
                         if !configure.fullscreen && !configure.maximized {
                             if state.surface_state.xdg_surface().is_some() {
+                                // The compositor leaves the size to the window, as it does in the first
+                                // configure. One that was just requested goes first, or the compositor
+                                // would be told the old size and insist on it.
+                                let requested = configure
+                                    .size
+                                    .is_none()
+                                    .then(|| state.requested_size.take())
+                                    .flatten();
                                 // Only xdg sizes describe window geometry excluding client insets.
                                 configure.size = configure.windowed_size(
                                     state.inset(),
-                                    was_maximized.then_some(state.window_bounds.size),
+                                    requested.or(was_maximized.then_some(state.window_bounds.size)),
                                 );
                             }
                             if let Some(size) = configure.size {
@@ -1795,10 +1806,16 @@ impl PlatformWindow for WaylandWindow {
             window_geometry.size.height,
         );
 
+        state.requested_size = Some(size);
         state
             .globals
             .executor
-            .spawn(async move { state_ptr.resize(size) })
+            .spawn(async move {
+                let requested = state_ptr.state.borrow_mut().requested_size.take();
+                if let Some(size) = requested {
+                    state_ptr.resize(size);
+                }
+            })
             .detach();
     }
 

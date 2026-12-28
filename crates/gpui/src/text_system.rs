@@ -306,6 +306,8 @@ impl Drop for MissingGlyphReceiver {
 /// zooming, and display scale changes grow the map for the lifetime of the
 /// process.
 const MAX_RASTER_BOUNDS: usize = 1 << 16;
+/// Maximum number of character advances retained by [`TextSystem`].
+const MAX_ADVANCES: usize = 1 << 16;
 const MAX_IDLE_WRAPPERS: usize = 64;
 
 /// The GPUI text rendering sub system.
@@ -313,6 +315,8 @@ pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
     fonts: RwLock<FontCache>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
+    /// In ems. Some platforms parse the font's tables for each one.
+    advances: RwLock<FxHashMap<(FontId, char), Size<f32>>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<LruCache<FontIdWithSize, CharWidthCache, FxBuildHasher>>,
     fallback_font_stack: SmallVec<[Font; 2]>,
@@ -411,6 +415,7 @@ impl TextSystem {
         TextSystem {
             platform_text_system,
             font_metrics: RwLock::default(),
+            advances: RwLock::default(),
             raster_bounds: RwLock::default(),
             fonts: RwLock::default(),
             wrapper_pool: Mutex::new(LruCache::with_hasher(MAX_IDLE_WRAPPERS, FxBuildHasher)),
@@ -502,6 +507,7 @@ impl TextSystem {
         self.platform_text_system.add_fonts(fonts)?;
         *self.fonts.write() = FontCache::default();
         self.raster_bounds.write().clear();
+        self.advances.write().clear();
         self.missing_glyph_reporter.reset();
         let mut pool = self.wrapper_pool.lock();
         pool.clear();
@@ -593,6 +599,10 @@ impl TextSystem {
 
     /// Get the advance width for the given character, in the given font and size.
     pub fn advance(&self, font_id: FontId, font_size: Pixels, ch: char) -> Result<Size<Pixels>> {
+        let key = (font_id, ch);
+        if let Some(advance) = self.advances.read().get(&key) {
+            return Ok(*advance * font_size);
+        }
         let glyph_id = self
             .platform_text_system
             .glyph_for_char(font_id, ch)
@@ -600,6 +610,11 @@ impl TextSystem {
         let result = self.platform_text_system.advance(font_id, glyph_id)?
             / self.units_per_em(font_id) as f32;
 
+        let mut advances = self.advances.write();
+        if advances.len() >= MAX_ADVANCES {
+            advances.clear();
+        }
+        advances.insert(key, result);
         Ok(result * font_size)
     }
 
@@ -1606,6 +1621,7 @@ pub(crate) mod font_resolution_tests {
     pub(crate) struct CountingTextSystem {
         pub(crate) font_id_calls: AtomicUsize,
         pub(crate) font_metrics_calls: AtomicUsize,
+        pub(crate) advance_calls: AtomicUsize,
         pub(crate) raster_bounds_calls: AtomicUsize,
         pub(crate) rasterize_calls: AtomicUsize,
         returned_font_id: AtomicUsize,
@@ -1616,6 +1632,7 @@ pub(crate) mod font_resolution_tests {
             Self {
                 font_id_calls: AtomicUsize::new(0),
                 font_metrics_calls: AtomicUsize::new(0),
+                advance_calls: AtomicUsize::new(0),
                 raster_bounds_calls: AtomicUsize::new(0),
                 rasterize_calls: AtomicUsize::new(0),
                 returned_font_id: AtomicUsize::new(initial_font_id),
@@ -1645,6 +1662,7 @@ pub(crate) mod font_resolution_tests {
             NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
         }
         fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            self.advance_calls.fetch_add(1, Ordering::SeqCst);
             NoopTextSystem::new().advance(font_id, glyph_id)
         }
         fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
@@ -1736,6 +1754,26 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_character_is_measured_once_per_font() {
+        let platform = Arc::new(CountingTextSystem::new(3));
+        let text_system = TextSystem::new(platform.clone());
+        let font = FontId(3);
+
+        let small = text_system.advance(font, px(10.), 'a').unwrap();
+        let large = text_system.advance(font, px(20.), 'a').unwrap();
+        assert_eq!(large.width, small.width * 2.);
+        assert_eq!(platform.advance_calls.load(Ordering::SeqCst), 1);
+
+        text_system.advance(font, px(10.), 'b').unwrap();
+        text_system.advance(FontId(4), px(10.), 'a').unwrap();
+        assert_eq!(platform.advance_calls.load(Ordering::SeqCst), 3);
+
+        text_system.add_fonts(Vec::new()).unwrap();
+        text_system.advance(font, px(10.), 'a').unwrap();
+        assert_eq!(platform.advance_calls.load(Ordering::SeqCst), 4);
     }
 }
 

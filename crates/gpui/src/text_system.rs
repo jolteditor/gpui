@@ -17,8 +17,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
-    TextRenderingMode, px,
+    Bounds, DevicePixels, GenericFontFamily, Hsla, Pixels, PlatformTextSystem, Point, Result,
+    SharedString, Size, TextRenderingMode, px,
 };
 use anyhow::Context as _;
 use core::fmt;
@@ -453,6 +453,13 @@ impl TextSystem {
         names.sort_unstable();
         names.dedup();
         names
+    }
+
+    /// Returns the family that the platform uses for a generic one, if it is available.
+    ///
+    /// [`Self::resolve_font`] takes family names only, so it doesn't find `sans-serif`.
+    pub fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
+        self.platform_text_system.generic_font_family(family)
     }
 
     pub(crate) fn platform(&self) -> &dyn PlatformTextSystem {
@@ -1652,6 +1659,9 @@ pub(crate) mod font_resolution_tests {
             self.font_id_calls.fetch_add(1, Ordering::SeqCst);
             Ok(FontId(self.returned_font_id.load(Ordering::SeqCst)))
         }
+        fn generic_font_family(&self, family: GenericFontFamily) -> Option<SharedString> {
+            (family == GenericFontFamily::SansSerif).then(|| "Noto Sans".into())
+        }
         fn font_metrics(&self, font_id: FontId) -> FontMetrics {
             self.font_metrics_calls.fetch_add(1, Ordering::SeqCst);
             let mut metrics = NoopTextSystem::new().font_metrics(font_id);
@@ -1774,6 +1784,17 @@ pub(crate) mod font_resolution_tests {
         text_system.add_fonts(Vec::new()).unwrap();
         text_system.advance(font, px(10.), 'a').unwrap();
         assert_eq!(platform.advance_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_generic_family_has_the_platform_s_name() {
+        let text_system = TextSystem::new(Arc::new(CountingTextSystem::new(3)));
+        let family = |family| text_system.generic_font_family(family);
+        assert_eq!(
+            family(GenericFontFamily::SansSerif).as_deref(),
+            Some("Noto Sans")
+        );
+        assert_eq!(family(GenericFontFamily::Cursive), None);
     }
 }
 

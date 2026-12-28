@@ -35,7 +35,7 @@ use windows::{
     core::*,
 };
 
-use crate::clipboard::{DropFiles, dragged_string, with_file_names};
+use crate::clipboard::{DropFiles, dragged_string, text_global, with_file_names};
 use crate::display::{
     WindowsDisplay, available_monitors, get_monitor_info, get_scale_factor_for_monitor,
 };
@@ -204,7 +204,7 @@ struct WindowsWindowState {
     mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
-    pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    pending_external_drag: RefCell<Option<(CLIPBOARD_FORMAT, Owned<HGLOBAL>)>>,
 }
 
 pub(crate) enum Activation {
@@ -1611,17 +1611,24 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
-        // Encode the paths now so a payload with nothing draggable declines the drag
+        // Encode the payload now so one with nothing draggable declines the drag
         // instead of handing GPUI's drag to an OS drag that never starts.
-        let global = match drop_files_global(paths) {
-            Ok(global) => global,
+        let data = match payload {
+            ExternalDragPayload::Files(paths) => {
+                drop_files_global(paths).map(|global| (CF_HDROP, global))
+            }
+            ExternalDragPayload::Text(drag) => {
+                drag_text_global(&drag.text).map(|global| (CF_UNICODETEXT, global))
+            }
+        };
+        let data = match data {
+            Ok(data) => data,
             Err(error) => {
                 log::warn!("start_external_drag declined: {error:#}");
                 return false;
             }
         };
-        self.state.pending_external_drag.replace(Some(global));
+        self.state.pending_external_drag.replace(Some(data));
         // SAFETY: `self.hwnd` is this window's handle, and the message carries no pointers.
         let posted = unsafe {
             PostMessageW(
@@ -1927,17 +1934,22 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 }
 
-/// Runs the OS drag loop for `global`, the `CF_HDROP` data built by [`drop_files_global`].
-fn start_file_drag(hwnd: HWND, global: Owned<HGLOBAL>) -> Result<DROPEFFECT> {
+/// Runs the OS drag loop for `global`, the data in `format` built by [`drop_files_global`] or
+/// [`drag_text_global`].
+fn run_external_drag(
+    hwnd: HWND,
+    format: CLIPBOARD_FORMAT,
+    global: Owned<HGLOBAL>,
+) -> Result<DROPEFFECT> {
     // SAFETY: `hwnd` is the source window's handle. `format` and `medium` describe `global`,
-    // a valid moveable global holding `CF_HDROP` data, and both outlive the `SetData` call.
+    // a valid moveable global holding data in that format, and both outlive the `SetData` call.
     // With `fRelease` set, a successful `SetData` takes ownership of `global`, so it is
     // forgotten rather than freed; on failure `?` returns and `global` frees it. The data
     // object keeps the data alive for as long as drop targets can query it.
     unsafe {
         let data_object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
         let format = FORMATETC {
-            cfFormat: CF_HDROP.0,
+            cfFormat: format.0,
             ptd: std::ptr::null_mut(),
             dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
@@ -1969,6 +1981,12 @@ fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
         }
     }
     files.into_global()
+}
+
+fn drag_text_global(text: &str) -> Result<Owned<HGLOBAL>> {
+    anyhow::ensure!(!text.is_empty(), "no text");
+    // The data is null-terminated.
+    text_global(&text.replace('\0', " ").replace("\r\n", "\n"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2619,7 +2637,8 @@ mod tests {
     mod input;
 
     use super::{
-        CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
+        CaptionButton, ClickState, WindowBorderOffset, drag_text_global, dragged_string,
+        drop_files_global, system_backdrop,
     };
     use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
@@ -5017,6 +5036,15 @@ mod tests {
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
         assert!(drop_files_global(&FileDragPaths::default()).is_err());
+    }
+
+    #[test]
+    fn test_drag_text_global_round_trips_text() {
+        for text in ["naïve 🦀\ntext", "naïve 🦀\r\ntext"] {
+            let global = drag_text_global(text).unwrap();
+            assert_eq!(dragged_string(*global).unwrap(), "naïve 🦀\ntext");
+        }
+        assert!(drag_text_global("").is_err());
     }
 
     #[test]

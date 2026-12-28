@@ -772,22 +772,31 @@ impl WaylandClientStatePtr {
             return false;
         };
 
-        let ExternalDragPayload::Files(paths) = payload;
-        let uri_list = file_uri_list(paths);
-        if uri_list.is_empty() {
+        let (mime_types, bytes): (&[&str], _) = match payload {
+            ExternalDragPayload::Files(paths) => (&[FILE_LIST_MIME_TYPE], file_uri_list(paths)),
+            ExternalDragPayload::Text(drag) => (&TEXT_MIME_TYPES, drag.text.clone()),
+        };
+        if bytes.is_empty() {
             return false;
         }
 
         let serial = state.serial_tracker.get(SerialKind::MousePress);
         let source =
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
-        source.offer(FILE_LIST_MIME_TYPE.to_string());
-        source.set_actions(DndAction::Copy | DndAction::Move);
+        for mime_type in mime_types {
+            source.offer(mime_type.to_string());
+        }
+        // The files' receiver may move them. Text stays, as nothing tells the application to
+        // remove what another one took.
+        source.set_actions(match payload {
+            ExternalDragPayload::Files(_) => DndAction::Copy | DndAction::Move,
+            ExternalDragPayload::Text(_) => DndAction::Copy,
+        });
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
         state.external_drag = Some(ExternalDrag {
             source,
-            bytes: uri_list.into_bytes(),
+            bytes: bytes.into_bytes(),
             window,
         });
         true

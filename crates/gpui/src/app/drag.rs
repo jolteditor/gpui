@@ -40,7 +40,11 @@ pub(super) struct DragState {
 struct PlatformDrag {
     source_window: WindowId,
     state: PlatformDragState,
+    /// Told that the platform is done with a drag that the application tracks itself.
+    on_end: Option<PlatformDragEnded>,
 }
+
+type PlatformDragEnded = Box<dyn FnOnce(&mut App)>;
 
 enum PlatformDragState {
     Suspended(AnyDrag),
@@ -184,8 +188,23 @@ impl App {
         self.drag.platform = Some(PlatformDrag {
             source_window: window.window_handle().window_id(),
             state: PlatformDragState::Suspended(drag),
+            on_end: None,
         });
         window.refresh();
+    }
+
+    /// The platform has a drag that `source_window` started without an [`AnyDrag`]. It comes back
+    /// to its window as any other drag from the platform does.
+    pub(crate) fn platform_drag_started(
+        &mut self,
+        source_window: WindowId,
+        on_end: impl FnOnce(&mut App) + 'static,
+    ) {
+        self.drag.platform = Some(PlatformDrag {
+            source_window,
+            state: PlatformDragState::RestoredInSourceWindow,
+            on_end: Some(Box::new(on_end)),
+        });
     }
 
     /// `value` is what other applications drag: [`ExternalPaths`] or [`ExternalText`].
@@ -236,16 +255,17 @@ impl App {
     }
 
     pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
-        if !self
+        let Some(drag) = self
             .drag
             .platform
-            .as_ref()
-            .is_some_and(|drag| drag.source_window == source_window)
-        {
+            .take_if(|drag| drag.source_window == source_window)
+        else {
             return false;
-        }
-        self.drag.platform = None;
+        };
         self.drag.active = None;
+        if let Some(on_end) = drag.on_end {
+            on_end(self);
+        }
         true
     }
 }

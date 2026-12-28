@@ -78,6 +78,7 @@ pub(super) struct TestWindowState {
     appearance: WindowAppearance,
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
+    external_drag_texts: Vec<String>,
     start_external_drag_result: bool,
 }
 
@@ -215,6 +216,7 @@ impl TestWindow {
             appearance: WindowAppearance::Light,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
+            external_drag_texts: Vec::new(),
             start_external_drag_result: false,
         };
         Self(Rc::new(Mutex::new(state)), Some(registration))
@@ -787,6 +789,9 @@ impl PlatformWindow for TestWindow {
         match payload {
             crate::ExternalDragPayload::Files(paths) => {
                 state.external_drag_files.extend_from_slice(paths.entries());
+            }
+            crate::ExternalDragPayload::Text(drag) => {
+                state.external_drag_texts.push(drag.text.clone());
             }
         }
         state.start_external_drag_result

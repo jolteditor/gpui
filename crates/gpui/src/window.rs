@@ -6577,7 +6577,7 @@ impl Window {
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
-                        modifiers: Modifiers::default(),
+                        modifiers: self.platform_window.modifiers(),
                     })
                 }
                 FileDropEvent::TextEntered { position, text } => {
@@ -6586,7 +6586,7 @@ impl Window {
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
-                        modifiers: Modifiers::default(),
+                        modifiers: self.platform_window.modifiers(),
                     })
                 }
                 FileDropEvent::Pending { position } => {
@@ -6594,7 +6594,7 @@ impl Window {
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
-                        modifiers: Modifiers::default(),
+                        modifiers: self.platform_window.modifiers(),
                     })
                 }
                 FileDropEvent::Submit { position } => {
@@ -6603,7 +6603,7 @@ impl Window {
                     PlatformInput::MouseUp(MouseUpEvent {
                         button: MouseButton::Left,
                         position,
-                        modifiers: Modifiers::default(),
+                        modifiers: self.platform_window.modifiers(),
                         click_count: 1,
                     })
                 }
@@ -6715,6 +6715,29 @@ impl Window {
         cx.promote_active_drag(self, |window, payload| {
             window.platform_window.start_external_drag(payload)
         });
+    }
+
+    /// Hands a drag that the application tracks itself, rather than with
+    /// [`on_drag`](crate::StatefulInteractiveElement::on_drag), to the platform, so that it can be
+    /// dropped in other applications. Call it as the mouse leaves the window with its left button
+    /// held.
+    ///
+    /// Returns whether the platform took it. From then on windows get no mouse events of their
+    /// own. The drag is over them as one from another application is, with an
+    /// [`ExternalText`](crate::ExternalText) or [`ExternalPaths`](crate::ExternalPaths), until
+    /// `on_end` is called, wherever it was dropped, or once the window is closed.
+    pub fn start_external_drag(
+        &mut self,
+        payload: &crate::ExternalDragPayload,
+        cx: &mut App,
+        on_end: impl FnOnce(&mut App) + 'static,
+    ) -> bool {
+        let started = self.platform_window.can_start_external_drag()
+            && self.platform_window.start_external_drag(payload);
+        if started {
+            cx.platform_drag_started(self.handle.window_id(), on_end);
+        }
+        started
     }
 
     /// Whether recognized touch pans may use the platform's predicted touch
@@ -8918,10 +8941,10 @@ mod tests {
         FocusHandle, InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent,
         Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
         ParentElement, Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        StatefulInteractiveElement as _, Styled, TestAppContext, TextDrag, ThermalState,
+        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
+        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -11142,6 +11165,80 @@ mod tests {
             "failed to drop text: {update_result:?}"
         );
         assert_eq!(observed_drops.borrow().as_slice(), ["dropped"]);
+    }
+
+    #[gpui::test]
+    fn an_applications_own_drag_goes_to_the_platform(cx: &mut TestAppContext) {
+        struct TextDropView(Rc<RefCell<Vec<(String, crate::Modifiers)>>>);
+
+        impl Render for TextDropView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.0.clone();
+                div().id("drop-target").size_full().on_drop(
+                    move |text: &ExternalText, window, _| {
+                        drops
+                            .borrow_mut()
+                            .push((text.0.clone(), window.modifiers()));
+                    },
+                )
+            }
+        }
+
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let drops = drops.clone();
+                move |_, _| TextDropView(drops)
+            })
+            .into();
+        let payload = ExternalDragPayload::Text(TextDrag {
+            text: "dragged".to_string(),
+            image: None,
+        });
+        let position = point(px(30.), px(30.));
+        let ended = Rc::new(Cell::new(0));
+        let on_end = |ended: &Rc<Cell<usize>>| {
+            let ended = ended.clone();
+            move |_: &mut crate::App| ended.set(ended.get() + 1)
+        };
+
+        let declined = cx
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.start_external_drag(&payload, cx, on_end(&ended))
+            })
+            .unwrap();
+        assert!(!declined);
+        cx.platform()
+            .expect_window(window)
+            .set_start_external_drag_result(true);
+
+        // The platform's events have none, but the drop is one with the modifiers that are held.
+        let held = crate::Modifiers::command();
+        crate::VisualTestContext::from_window(window, cx).simulate_modifiers_change(held);
+        cx.update_window(window, |_, window, cx| {
+            assert!(window.start_external_drag(&payload, cx, on_end(&ended)));
+            // It comes back to its own window, twice.
+            let entered = || FileDropEvent::TextEntered {
+                position,
+                text: ExternalText("dragged".to_string()),
+            };
+            window.dispatch_event(entered().to_platform_input(), cx);
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+            window.dispatch_event(entered().to_platform_input(), cx);
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+            assert_eq!(ended.get(), 0);
+            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+            window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
+        })
+        .unwrap();
+        assert_eq!(ended.get(), 1);
+        assert_eq!(*drops.borrow(), [("dragged".to_string(), held)]);
+        assert_eq!(
+            cx.platform().expect_window(window).external_drag_texts(),
+            ["dragged", "dragged"]
+        );
     }
 
     struct FocusForwarder {

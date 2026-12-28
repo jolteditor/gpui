@@ -1,8 +1,9 @@
 use crate::{
-    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, Size, point, seal::Sealed,
+    Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, RenderImage, Size, point,
+    seal::Sealed,
 };
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
 
 /// An event from a platform input source.
 pub trait InputEvent: Sealed + 'static {
@@ -868,6 +869,27 @@ pub struct ExternalText(pub String);
 pub enum ExternalDragPayload {
     /// Real on-disk paths, handed to the platform as an outbound file drag.
     Files(FileDragPaths),
+    /// Text, which other applications can copy.
+    Text(TextDrag),
+}
+
+/// Text handed to the platform for a native drag.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TextDrag {
+    /// The text that is dragged. The platform declines an empty one.
+    pub text: String,
+    /// What goes with the pointer on macOS. Other platforms show the pointer alone.
+    pub image: Option<TextDragImage>,
+}
+
+/// The picture of a [`TextDrag`].
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TextDragImage {
+    /// The picture, of which the first frame is shown.
+    pub image: Arc<RenderImage>,
+    /// Where it was in the window when the mouse button was pressed. It keeps its distance to the
+    /// pointer from there.
+    pub bounds: Bounds<Pixels>,
 }
 
 /// Paths handed to the platform for a native file drag. Directory metadata is

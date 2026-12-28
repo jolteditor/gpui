@@ -15,9 +15,9 @@ use gpui::{
     FrameRequestSource, KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
-    SystemWindowTab, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowParams, WindowVisibility, point, px, size,
+    PlatformWindow, Point, PromptButton, PromptLevel, RenderImage, RequestFrameOptions,
+    SharedString, Size, SystemWindowTab, TextDrag, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowParams, WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -41,14 +41,15 @@ use objc2::{
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
-    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
-    NSEventModifierFlags, NSEventType, NSPasteboardTypeString, NSPasteboardWriting,
-    NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSBackingStoreType, NSBeep, NSBitmapFormat, NSBitmapImageRep, NSButton, NSColor,
+    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
+    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType, NSImage,
+    NSPasteboardTypeString, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
+    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -514,6 +515,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             sel!(draggingSession:sourceOperationMaskForDraggingContext:),
             dragging_session_source_operation_mask
                 as extern "C" fn(_, Sel, *mut AnyObject, NSDraggingContext) -> NSDragOperation,
+        );
+        decl.add_method(
+            sel!(ignoreModifierKeysForDraggingSession:),
+            ignores_modifiers_for_dragging_session as extern "C" fn(_, Sel, *mut AnyObject) -> Bool,
         );
         decl.add_method(
             sel!(draggingSession:endedAtPoint:operation:),
@@ -2599,18 +2604,26 @@ impl PlatformWindow for MacWindow {
     }
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
-        let ExternalDragPayload::Files(paths) = payload;
-        if paths.entries().is_empty() {
-            log::warn!("start_external_drag declined: no paths");
+        let paths = match payload {
+            ExternalDragPayload::Files(paths) => paths.entries(),
+            ExternalDragPayload::Text(_) => &[],
+        };
+        let is_empty = match payload {
+            ExternalDragPayload::Files(paths) => paths.entries().is_empty(),
+            ExternalDragPayload::Text(drag) => drag.text.is_empty(),
+        };
+        if is_empty {
+            log::warn!("start_external_drag declined: nothing to drag");
             return false;
         }
 
-        let (native_view, native_window, last_left_mouse_down_event) = {
+        let (native_view, native_window, last_left_mouse_down_event, height) = {
             let state = self.0.lock();
             (
                 state.native_view.as_ptr(),
                 state.native_window,
                 state.last_left_mouse_down_event.clone(),
+                f64::from(state.content_size().height),
             )
         };
 
@@ -2635,7 +2648,12 @@ impl PlatformWindow for MacWindow {
                 NSSize::new(32., 32.),
             );
 
-            for (path, is_directory) in paths.entries() {
+            if let ExternalDragPayload::Text(drag) = payload {
+                let item = dragging_text(drag, location, height);
+                let _: () = msg_send![dragging_items, addObject: Retained::as_ptr(&item)];
+            }
+
+            for (path, is_directory) in paths {
                 // Preserve non-UTF-8 paths
                 let Ok(path_bytes) = CString::new(path.as_os_str().as_bytes()) else {
                     log::warn!("start_external_drag skipped path containing an interior nul byte");
@@ -4226,6 +4244,62 @@ fn screen_point_to_gpui_point(this: &AnyObject, position: NSPoint) -> Point<Pixe
     point(px(window_x as f32), px(window_y as f32))
 }
 
+/// The item for text whose drag began with a press at `location`, in a window whose content is
+/// `height` high.
+fn dragging_text(drag: &TextDrag, location: NSPoint, height: f64) -> Retained<NSDraggingItem> {
+    let text = NSString::from_str(&drag.text);
+    let writer = ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&*text);
+    let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+    let image = drag.image.as_ref().and_then(|drag| {
+        let bounds = drag.bounds.map(f64::from);
+        let size = NSSize::new(bounds.size.width, bounds.size.height);
+        // AppKit measures from the lower left.
+        let origin = NSPoint::new(bounds.origin.x, height - bounds.origin.y - size.height);
+        Some((native_image(&drag.image, size)?, NSRect::new(origin, size)))
+    });
+    match image {
+        // SAFETY: `NSImage` is one of the classes that the contents can be.
+        Some((image, frame)) => unsafe { item.setDraggingFrame_contents(frame, Some(&image)) },
+        // AppKit raises an exception for a frame without a size.
+        None => item.setDraggingFrame(NSRect::new(location, NSSize::new(1., 1.))),
+    }
+    item
+}
+
+/// The first frame of `image`, drawn at `size`.
+fn native_image(image: &RenderImage, size: NSSize) -> Option<Retained<NSImage>> {
+    let pixels = image.as_bytes(0)?;
+    let dimensions = image.size(0);
+    let (width, height) = (i32::from(dimensions.width), i32::from(dimensions.height));
+    // SAFETY: With no planes given, the representation allocates its own, of `height` rows of
+    // `width` packed 4-byte pixels.
+    let representation = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            width as isize,
+            height as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            NSBitmapFormat::AlphaNonpremultiplied,
+            width as isize * 4,
+            32,
+        )
+    }?;
+    let data = NonNull::new(representation.bitmapData())?;
+    // SAFETY: As above, the data has the length of the image's pixels, which are packed too.
+    let data = unsafe { std::slice::from_raw_parts_mut(data.as_ptr(), pixels.len()) };
+    for (rgba, bgra) in data.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+        rgba.copy_from_slice(&[bgra[2], bgra[1], bgra[0], bgra[3]]);
+    }
+    let native = NSImage::initWithSize(NSImage::alloc(), size);
+    native.addRepresentation(&representation);
+    Some(native)
+}
+
 fn is_drag_from_this_window(this: &AnyObject, dragging_info: *mut AnyObject) -> bool {
     let source: *mut AnyObject = unsafe { msg_send![dragging_info, draggingSource] };
     std::ptr::eq(source as *const AnyObject, this as *const AnyObject)
@@ -4346,6 +4420,16 @@ extern "C" fn dragging_session_source_operation_mask(
         operation.bits()
     );
     operation
+}
+
+/// Only `dragging_session_source_operation_mask` says what a drag can do. AppKit would leave of that
+/// what the modifiers stand for, so that with Command held nothing could take the drag.
+extern "C" fn ignores_modifiers_for_dragging_session(
+    _: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+) -> Bool {
+    Bool::YES
 }
 
 extern "C" fn dragging_session_ended(
@@ -4680,6 +4764,37 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragged_text_has_its_image_where_the_window_has_it() {
+        let pixels = [[255, 128, 0, 255], [0, 0, 0, 0]].concat();
+        let frame = gpui::ImageFrame::from_bgra(2, 1, pixels, Duration::ZERO).unwrap();
+        let mut drag = TextDrag {
+            text: "naïve".to_string(),
+            image: Some(gpui::TextDragImage {
+                image: Arc::new(RenderImage::from_frames([frame])),
+                bounds: Bounds::new(point(px(10.), px(20.)), size(px(40.), px(16.))),
+            }),
+        };
+        let location = NSPoint::new(12., 70.);
+
+        let item = dragging_text(&drag, location, 100.);
+        let text = item.item().downcast::<NSString>().unwrap();
+        assert_eq!(text.to_string(), "naïve");
+        let frame = NSRect::new(NSPoint::new(10., 64.), NSSize::new(40., 16.));
+        assert_eq!(item.draggingFrame(), frame);
+        let image = native_image(&drag.image.take().unwrap().image, frame.size).unwrap();
+        assert_eq!(image.size(), frame.size);
+        let pixels = image.representations().objectAtIndex(0);
+        let pixels = pixels.downcast::<NSBitmapImageRep>().unwrap();
+        // SAFETY: The representation has a row of two 4-byte pixels.
+        let pixels = unsafe { std::slice::from_raw_parts(pixels.bitmapData(), 8) };
+        assert_eq!(pixels, [0, 128, 255, 255, 0, 0, 0, 0]);
+
+        // Without an image AppKit still wants a frame.
+        let frame = dragging_text(&drag, location, 100.).draggingFrame();
+        assert_eq!(frame, NSRect::new(location, NSSize::new(1., 1.)));
+    }
 
     #[test]
     fn ime_key_routing_queries_option_keys_only_outside_composition() {

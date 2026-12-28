@@ -13,6 +13,7 @@ This is [GPUI](https://github.com/zed-industries/gpui) with changes that the cod
 | Windows: `read_clipboard_async` doesn't wait on the main thread for a program that is slow to answer | Branch [`windows-clipboard-async`](https://github.com/jolteditor/gpui/tree/windows-clipboard-async) |
 | Wayland: a window that the pointer isn't over no longer takes its place in another window for its own | Branch [`wayland-mouse-position`](https://github.com/jolteditor/gpui/tree/wayland-mouse-position) |
 | Linux: a window that isn't resizable keeps its size, and tiling window managers leave it floating | Branch [`linux-fixed-size-windows`](https://github.com/jolteditor/gpui/tree/linux-fixed-size-windows) |
+| Wayland: a size asked for with `Window::resize` while the window opens isn't lost | Branch [`wayland-resize-at-opening`](https://github.com/jolteditor/gpui/tree/wayland-resize-at-opening) |
 | `PathPromptOptions::directory`: the folder that the system's open dialog starts in | Branch [`open-dialog-folder`](https://github.com/jolteditor/gpui/tree/open-dialog-folder) |
 | Wayland: closing a popup closes the popups opened from it first, where the desktop ended the app before | GPUI's pull request [871](https://github.com/zed-industries/gpui/pull/871) by Agustin Bustos Cazaux, still open |
 | macOS and Windows: `WindowKind::AnchoredPopup` | GPUI's pull request [1019](https://github.com/zed-industries/gpui/pull/1019) by 황인성, still open |

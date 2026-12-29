@@ -4069,7 +4069,7 @@ impl Window {
             .records
             .reconcile_native_view_hitboxes(&kept)
         {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+            self.update_mouse_hit_test(cx);
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -4309,7 +4309,7 @@ impl Window {
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.update_mouse_hit_test(cx);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -6904,8 +6904,24 @@ impl Window {
         });
     }
 
+    /// Finds what is under the mouse, of which nothing is hovered where [`App::set_hover_filter`]'s filter says so.
+    fn update_mouse_hit_test(&mut self, cx: &App) {
+        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        if let Some(filter) = &cx.hover_filter
+            && !filter(self.handle.window_id(), self.mouse_position)
+        {
+            self.mouse_hit_test.hover_hitbox_count = 0;
+        }
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        // A press or release is for what is under the mouse, whether that can be hovered or not.
+        let is_press = event.is::<crate::MouseDownEvent>() || event.is::<MouseUpEvent>();
+        if is_press {
+            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        } else {
+            self.update_mouse_hit_test(cx);
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -6935,6 +6951,10 @@ impl Window {
         // Auto-release pointer capture on mouse up
         if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
             self.captured_hitbox = None;
+        }
+
+        if is_press {
+            self.update_mouse_hit_test(cx);
         }
 
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving
@@ -8365,7 +8385,7 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.update_mouse_hit_test(cx);
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();

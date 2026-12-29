@@ -431,6 +431,7 @@ type Listener = Box<dyn FnMut(&dyn Any, &mut App) -> bool + 'static>;
 type MissingGlyphCallback = Box<dyn FnMut(&[MissingGlyph], &mut App) + 'static>;
 pub(crate) type KeystrokeObserver =
     Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App) -> bool + 'static>;
+type HoverFilter = dyn Fn(WindowId, Point<Pixels>) -> bool;
 type QuitHandler = Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>;
 type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
@@ -1024,6 +1025,7 @@ pub struct App {
 
     window_update_stack: Vec<WindowUpdateEntry>,
     pub(crate) cursor_hide_mode: CursorHideMode,
+    pub(crate) hover_filter: Option<Rc<HoverFilter>>,
     reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
@@ -1149,6 +1151,7 @@ impl App {
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode,
                 cursor_hide_mode: CursorHideMode::default(),
+                hover_filter: None,
                 reduce_motion: false,
                 synced_animation_epoch,
                 power_mode,
@@ -1418,6 +1421,17 @@ impl App {
     /// to keyboard input.
     pub fn set_cursor_hide_mode(&mut self, mode: CursorHideMode) {
         self.cursor_hide_mode = mode;
+    }
+
+    /// Sets where elements can be hovered. `filter` is asked with a window and the mouse's position
+    /// in it. Where it returns `false`, no element there is hovered: none has its hover style, a
+    /// tooltip or its cursor, as if the mouse were outside of the window. Presses, releases and
+    /// scrolling go to the elements under the mouse regardless.
+    ///
+    /// This is for menus, which take the mouse while they are open. `filter` is asked as the mouse moves
+    /// and as a window is drawn, so refresh the windows when its answer changes.
+    pub fn set_hover_filter(&mut self, filter: impl Fn(WindowId, Point<Pixels>) -> bool + 'static) {
+        self.hover_filter = Some(Rc::new(filter));
     }
 
     /// Returns whether the cursor is currently visible according to the

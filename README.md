@@ -18,6 +18,7 @@ This is [GPUI](https://github.com/zed-industries/gpui) with changes that the cod
 | `TextSystem::generic_font_family`: the family that the platform uses for a generic one, such as sans-serif | Branch [`generic-font-family`](https://github.com/jolteditor/gpui/tree/generic-font-family) |
 | `PathPromptOptions::directory`: the folder that the system's open dialog starts in | Branch [`open-dialog-folder`](https://github.com/jolteditor/gpui/tree/open-dialog-folder) |
 | Text can be dragged from other applications and dropped, and dragged to them (not on X11) | Branch [`external-text-drags`](https://github.com/jolteditor/gpui/tree/external-text-drags) |
+| `App::set_hover_filter` says where elements can be hovered, so that everything rests while a menu is open | Branch [`hover-filter`](https://github.com/jolteditor/gpui/tree/hover-filter) |
 | Wayland: closing a popup closes the popups opened from it first, where the desktop ended the app before | GPUI's pull request [871](https://github.com/zed-industries/gpui/pull/871) by Agustin Bustos Cazaux, still open |
 | macOS and Windows: `WindowKind::AnchoredPopup` | GPUI's pull request [1019](https://github.com/zed-industries/gpui/pull/1019) by 황인성, still open |
 

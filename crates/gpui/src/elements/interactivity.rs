@@ -4411,6 +4411,66 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true, false]);
     }
 
+    #[gpui::test]
+    fn nothing_is_hovered_where_the_filter_says_so(cx: &mut TestAppContext) {
+        struct Buttons {
+            hovers: Rc<RefCell<Vec<bool>>>,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Buttons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (hovers, clicks) = (self.hovers.clone(), self.clicks.clone());
+                div()
+                    .id("button")
+                    .size(px(40.))
+                    .on_hover(move |hovered, _, _| hovers.borrow_mut().push(*hovered))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+
+        let (hovers, clicks) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(0)));
+        let window = cx.add_window({
+            let (hovers, clicks) = (hovers.clone(), clicks.clone());
+            move |_, _| Buttons { hovers, clicks }
+        });
+        let own = window.window_id();
+        let rests = Rc::new(Cell::new(false));
+        cx.update({
+            let rests = rests.clone();
+            move |cx| {
+                cx.set_hover_filter(move |window, at| {
+                    assert_eq!(window, own);
+                    !rests.get() || at.x >= px(30.)
+                });
+            }
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let move_to = |x: f32, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(point(px(x), px(10.)), None, crate::Modifiers::none());
+        };
+
+        move_to(10., &mut cx);
+        assert_eq!(hovers.take(), [true]);
+        // It ends without a move of the mouse.
+        rests.set(true);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        assert_eq!(hovers.take(), [false]);
+        move_to(12., &mut cx);
+        assert!(hovers.take().is_empty());
+        // A click is for the button all the same.
+        cx.simulate_click(point(px(12.), px(10.)), crate::Modifiers::none());
+        assert_eq!(clicks.get(), 1);
+        move_to(35., &mut cx);
+        move_to(12., &mut cx);
+        assert_eq!(hovers.take(), [true, false]);
+        rests.set(false);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        assert_eq!(hovers.take(), [true]);
+    }
+
     /// White text on black, swapped while hovered. The underline takes the text color.
     struct HoverColorsTestRow {
         group: bool,
